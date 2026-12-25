@@ -1,0 +1,256 @@
+# Reference
+
+## Environment
+
+The CLI, HTTP server and MCP server read the same `AGENT_BRAIN_*` variables.
+
+| Variable | Meaning |
+| --- | --- |
+| `AGENT_BRAIN_ROOT` | directory holding `graph.rl` and `transcripts.sqlite` (default `~/.local/share/agent-brain`) |
+| `AGENT_BRAIN_HOST` / `AGENT_BRAIN_PORT` | HTTP bind address (default `127.0.0.1:4319`) |
+| `AGENT_BRAIN_EMBED` | `none` \| `hash` \| `openai` \| `local` (local currently warns and falls back to hashing) |
+| `AGENT_BRAIN_EMBED_URL` / `_MODEL` / `_DIM` / `_KEY` | OpenAI-compatible embeddings endpoint (`_KEY_FILE` / `_KEY_JSON` also work) |
+| `AGENT_BRAIN_EMBED_FLOOR` | `openai` only: minimum vector score (0–1, unrelated text is at least ~0.5) for a fact or procedure to be recalled; default `0.65`, `0.72` suits `bge-m3`, `0.80` suits `qwen3-embedding:4b` with a query prefix (check with `scripts/eval-floor.py`) |
+| `AGENT_BRAIN_EMBED_QUERY_PREFIX` | `openai` only: text prepended to recall queries and never to stored facts or procedures, for instruction-aware models; `\n` and `\t` are unescaped |
+| `AGENT_BRAIN_LLM_URL` / `_MODEL` / `_KEY` | any OpenAI-compatible endpoint for `reflect` |
+| `AGENT_BRAIN_LLM_KEY_FILE` / `_JSON` | secret from a file or JSON path instead of an env var |
+| `AGENT_BRAIN_LLM_TEMPERATURE` | optional sampling temperature (default `0`) |
+| `AGENT_BRAIN_LLM_MAX_TOKENS` | optional limit on the length of a reflection reply |
+| `AGENT_BRAIN_LLM_REASONING` | optional `reasoning_effort` for reflection |
+| `AGENT_BRAIN_LLM_HEADERS` | optional JSON object of extra request headers |
+| `AGENT_BRAIN_LOG_REQUESTS` | set to `1` to log HTTP requests to stderr |
+| `AGENT_BRAIN_URL` | when set, the CLI and MCP server act as clients of a running daemon; otherwise the CLI and MCP server auto-detect a daemon on `127.0.0.1:4319` and fall back to the local store |
+| `AGENT_BRAIN_REMOTE_URL` | gateway mode for `agent-brain serve`: forward requests to this remote daemon while its `/health` is reachable, otherwise serve locally and sync captured transcripts back when it returns |
+| `AGENT_BRAIN_SESSION` | MCP server default session |
+
+## Multiple machines
+
+Keep the primary daemon on loopback (`127.0.0.1:4319`). On a secondary machine,
+forward the primary's loopback port over SSH and run the gateway on the normal
+local port:
+
+```bash
+ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:4320:127.0.0.1:4319 primary-host
+
+# ~/.config/agent-brain/env on the secondary
+AGENT_BRAIN_HOST=127.0.0.1
+AGENT_BRAIN_PORT=4319
+AGENT_BRAIN_EMBED=hash
+AGENT_BRAIN_REMOTE_URL=http://127.0.0.1:4320
+```
+
+Write that file before running `agent-brain setup` there, and setup will use it.
+
+Hooks, CLI, MCP and the Herdr mod on the secondary keep pointing at
+`127.0.0.1:4319`. While the tunnel is down, the gateway answers from its local
+fallback store (and the `/health` JSON reports `gateway: true`, the cached
+`remoteReachable` state and `pendingSync`). Once the tunnel is back, the worker
+replays sessions, events, session ends and pending encode requests to the
+primary, then resumes forwarding. Graph changes made directly against the
+fallback store while offline remain local; the primary performs the LLM
+reflection after the transcripts are replayed.
+
+### Updating every machine
+
+`scripts/deploy.sh` updates several Linux hosts over SSH. It is optional, and
+expects each host to have been set up once with the binaries in `~/.local/bin`
+(`cargo install` with `--root ~/.local`, then `agent-brain setup`). List the hosts in
+`~/.config/agent-brain/deploy-hosts`, primary first; `here` is the machine you
+run it from:
+
+```
+primary-host
+here
+laptop
+```
+
+```bash
+just deploy --check   # read-only: what each host runs, compared with origin/main
+just deploy           # run the checks, build once, update every host that is behind
+```
+
+Run it from a clean, up-to-date `main`. On each host it backs up the binaries and
+store to `~/.local/share/agent-brain-backups/deploy-*` (the last three are kept),
+swaps the binaries, restarts the service and checks `/health`. If the new build
+does not come up, the old binaries are restored and the rollout stops; the store
+is never restored automatically.
+
+Hooks and plugins are installed to `~/.local/share/agent-brain-integrations`, so
+they do not depend on a checkout. An unreachable host is skipped; run
+`just deploy` again when it is back.
+
+## Changing embedder
+
+A store's vector indexes are fixed to one embedder's dimension, so changing
+`AGENT_BRAIN_EMBED*` on an existing store needs a re-embed. Stop the daemon, set
+the new `AGENT_BRAIN_EMBED*` values, then:
+
+```sh
+agent-brain reembed
+```
+
+It computes every vector before writing, and copies the graph to
+`graph.rl.bak-<timestamp>` first. To undo, restore that file and the old settings.
+
+## Standing rules and retiring
+
+A standing rule is a fact, procedure or doctrine that a project's sessions
+always start with, so the project does not need an instruction file for it:
+
+```bash
+agent-brain note "Run just check before a PR" --session s1 --standing
+agent-brain standing                 # this project's rules
+agent-brain standing add <id>        # mark an existing entry
+agent-brain standing remove <id>
+agent-brain retire <id> --reason "no such crate" --replacement <id>
+agent-brain note "Release the service" --session s1 --kind procedure \
+  --step "just check" --step "just release" --caveat "never on a Friday"
+```
+
+`<id>` may also be the `session#seq` citation shown on a `[MEMORY]` line.
+
+Rules share a budget of about 600 tokens; `standing` reports any that did not
+fit. A retired entry keeps its history but is never recalled.
+
+## Projects
+
+A fact, procedure or doctrine belongs to the project named when it was written
+(`--project`, or the working directory), and otherwise to its session's.
+
+A working directory resolves to its repository or manifest directory. Git
+worktrees (including deleted `<repo>.wt/<name>` ones) and submodules count as
+the checkout they belong to. Temp directories, home, and unmarked directories
+under home or removable media are `general`; an explicit path is taken as given.
+
+```sh
+agent-brain projects
+agent-brain projects merge <from> <to>   # sessions, knowledge, standing rules and links
+agent-brain projects link <a> succeeds <b>   # or: part-of, related
+agent-brain projects links
+agent-brain projects unlink <a> <b>
+```
+
+Recall for a project also draws on the facts, procedures and doctrines of the
+projects it is linked to, one step away. They rank below the project's own at
+equal similarity and are labelled, as in `- fact [predecessor old-app, may be
+outdated]: ...`. `succeeds` works one way: the successor sees its predecessor.
+`part-of` and `related` work both ways. Standing rules, transcripts and episodes
+stay with their project. Two projects have one relation; linking them again
+replaces it.
+
+## Upkeep
+
+These open the store directly, so stop the daemon first and run them with its
+environment (compaction needs `AGENT_BRAIN_EMBED` to compare meaning; without it
+only identical wording counts).
+
+```sh
+agent-brain compact                      # list restated facts, procedures, doctrines
+agent-brain compact --apply              # back up graph.rl, then retire them
+agent-brain rehome <id> --project <p>    # an entry filed under the wrong project
+agent-brain sessions remove <id>...      # smoke-test sessions; refused if anything was learned
+```
+
+Compaction works within one project. Each retired entry points at the one that
+replaces it, and a standing rule is kept over an entry restating it. Read the dry
+run before applying. The backup covers `graph.rl` only; copy
+`transcripts.sqlite*` too before removing sessions.
+
+## Agent hooks
+
+Capture and recall are automatic once an agent's hook adapter is installed.
+Each hook sends a small JSON request to `agent-brain hook` (or directly to a
+running daemon's `POST /v1/hook`):
+
+- `session` registers the agent session and its project, and returns the
+  project's standing rules as a `[PROJECT RULES]` block. Recall does not repeat
+  them in that session.
+- `prompt` recalls project-first memory and returns a `[MEMORY]` block, then
+  records the user's prompt verbatim.
+- `events` appends assistant/tool transcript events. Pi child processes spawned by
+  `pi-subagents` tag their events `side = "subagent"` and never queue reflection.
+- `stop` captures the turn end without queuing reflection; `end` closes the
+  session and queues one when new `user`/`assistant`/`tool` events arrived since
+  the last reflection. Use `encode` to request a mid-session reflection
+  explicitly. The daemon worker drains the queue when an LLM is configured.
+- Hooks never wait for an LLM. If no daemon is reachable, the hook opens the
+  local store directly; if that store is busy it retries and falls back to a
+  durable `hook-spool.jsonl` file that the next local hook or daemon tick drains.
+
+`agent-brain setup` installs the adapters to
+`~/.local/share/agent-brain-integrations` and points each harness at them. The
+Herdr graph mod is separate:
+[agent-brain-graph](https://github.com/hc-nolan/herdr-mods/tree/main/agent-brain-graph)
+in herdr-mods.
+
+Set `AGENT_BRAIN_BIN` to override the `agent-brain` executable used by the
+adapters. Run `agent-brain serve` for background reflection (with
+`AGENT_BRAIN_LLM_*` set); without a daemon, hooks still capture and recall from
+the local store.
+
+## HTTP API
+
+`GET /health`, `GET /v1/projects`, `GET /v1/graph`, `GET /v1/stats`,
+`GET /v1/sessions`, `GET /v1/read`, `GET /v1/node`, and the POST actions
+`hook`, `session`, `events`, `episode`, `recall`, `note`, `reflect`, `end`,
+`search`, `standing`, `retire` under `/v1/<action>`, `projects/merge` and
+`projects/unlink` (`{"from", "to"}`), and `projects/link`
+(`{"from", "relation", "to"}`). `GET /v1/projects` also returns the `links`, and
+`GET /v1/standing` lists a project's rules.
+
+The MCP server offers `agent_brain_recall`, `note`, `read`, `retire`,
+`standing`, `reflect`, `search` and `stats`.
+
+MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "agent-brain": {
+      "command": "agent-brain-mcp"
+    }
+  }
+}
+```
+
+## Development
+
+```bash
+just check   # formatting, clippy and all tests; CI runs the same
+```
+
+### Layout
+
+| Path | Role |
+| --- | --- |
+| `src/transcripts.rs` | L2: append-only event log, FTS5 search, verbatim windows |
+| `src/schema.rs` | Graph schema and Cypher statements for Relate |
+| `src/store.rs` | Relate wrapper: open, query, write, stats, checkpoint |
+| `src/workspace.rs` | Project resolution and the single local store root |
+| `src/brain.rs` | Brain types, sessions and shared helpers |
+| `src/brain/recall.rs` | Recall fusion, project scoping and vector search |
+| `src/brain/write.rs` | Episode writes and notes |
+| `src/brain/reflect.rs` | Reflection extraction, procedures, doctrines, facts |
+| `src/brain/graph.rs` | Graph, project and provenance reads |
+| `src/brain/relations.rs` | Links between projects, and which ones recall follows |
+| `src/brain/maintain.rs` | Compacting restated knowledge, rehoming entries, removing test sessions |
+| `src/brain/reembed.rs` | Re-embedding a store with a new embedder |
+| `src/brain/digest.rs` | Transcript digest for reflection |
+| `src/curate.rs` | Standing project rules, retiring entries, near-duplicate checks |
+| `src/json.rs` | Shared JSON row accessors and lenient field deserializers |
+| `src/text.rs` | Shared text shaping helpers |
+| `src/util.rs` | Shared time, environment and sequence helpers |
+| `src/embed.rs` | Hashing and OpenAI-compatible embedders |
+| `src/llm.rs` | OpenAI-compatible LLM client and test fake |
+| `src/config.rs` | `AGENT_BRAIN_*` configuration and key files |
+| `src/client.rs` | Local brain facade and HTTP client |
+| `src/server.rs` | Axum JSON API and background encode/spool worker |
+| `src/setup.rs` | `agent-brain setup`: settings, hooks and service |
+| `src/hook.rs` | Hook envelope, automatic capture and recall, local spool |
+| `src/bin/agent-brain.rs` | CLI: setup, init, recall, note, reflect, search, read, sessions, graph, projects, stats, hook, serve |
+| `src/bin/agent-brain-mcp.rs` | stdio MCP server with the `agent_brain_*` tools |
+| `integrations/pi/agent-brain/` | Pi extension: session, prompt recall, assistant/tool capture, settle/shutdown hooks |
+| `integrations/claude/` | Claude Code hook adapter and idempotent installer |
+| `integrations/opencode/agent-brain/` | OpenCode v2 server plugin: prompt recall, events capture, idle/delete hooks |
