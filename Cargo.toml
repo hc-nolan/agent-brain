@@ -4,7 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Agent memory service: an immutable transcript log over SQLite FTS5 and a bitemporal belief graph over Relate"
 license = "MIT"
-publish = false
+repository = "https://github.com/hc-nolan/agent-brain"
+readme = "README.md"
+rust-version = "1.99"
+keywords = ["agent", "memory", "claude-code", "mcp", "llm"]
+categories = ["development-tools", "command-line-utilities"]
+# Repo upkeep that building and installing do not need.
+exclude = ["/.github", "/scripts", "/justfile", "/.gitignore"]
 
 [dependencies]
 async-trait = "0.1"

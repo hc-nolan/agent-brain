@@ -23,7 +23,7 @@ Requires Rust 1.99 or later, and Node.js for the Claude Code hooks.
 Only tested on Linux.
 
 ```bash
-cargo install --locked --git https://github.com/hc-nolan/agent-brain
+cargo install --locked agent-brain
 agent-brain setup
 ```
 
