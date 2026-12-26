@@ -185,8 +185,9 @@ running daemon's `POST /v1/hook`):
 `agent-brain setup` installs the adapters to
 `~/.local/share/agent-brain-integrations` and points each harness at them. On
 Linux the daemon runs as a systemd user service. On Windows it gets a launcher
-in the user's Startup folder that runs it hidden through `wscript` at logon;
-the adapters are copied rather than symlinked. The
+in the user's Startup folder that runs it hidden through `wscript` at logon
+(a crash stops it until the next logon, or until you run it again); the
+adapters are copied rather than symlinked. The
 Herdr graph mod is separate:
 [agent-brain-graph](https://github.com/hc-nolan/herdr-mods/tree/main/agent-brain-graph)
 in herdr-mods.

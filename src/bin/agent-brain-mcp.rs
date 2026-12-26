@@ -458,9 +458,14 @@ fn tools_value() -> Value {
     ])
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Before the runtime starts any threads, so setting env vars is sound.
     agent_brain::config::load_env_file();
+    tokio_main();
+}
+
+#[tokio::main]
+async fn tokio_main() {
     let mut mcp = Mcp::new();
     mcp.remote = find_daemon().await;
 

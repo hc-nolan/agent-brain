@@ -246,7 +246,9 @@ impl<R: BufRead> Ask<R> {
 }
 
 fn is_plain(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-._~:/?@%+=,[]".contains(c) || (cfg!(windows) && c == '\\')
+    c.is_ascii_alphanumeric()
+        || "-._~:/?@%+=,[]".contains(c)
+        || (cfg!(windows) && (c == '\\' || c == ' '))
 }
 
 #[derive(Debug, Default)]

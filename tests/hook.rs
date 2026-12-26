@@ -290,6 +290,9 @@ fn the_cli_hook_entrypoint_processes_locally_when_no_daemon_is_up() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-brain"))
         .arg("hook")
         .env("AGENT_BRAIN_ROOT", dir.path())
+        // Keep a real ~/.config/agent-brain/env on a dev machine out of the test.
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         // Force find_daemon to fail fast even when a dev daemon runs on 4319.
         .env("AGENT_BRAIN_URL", "http://127.0.0.1:9")
         .env_remove("AGENT_BRAIN_EMBED")

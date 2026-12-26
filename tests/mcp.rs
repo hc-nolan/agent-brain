@@ -12,6 +12,9 @@ use std::process::{Command, Stdio};
 fn run(root: &std::path::Path, messages: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-brain-mcp"))
         .env("AGENT_BRAIN_ROOT", root)
+        // Keep a real ~/.config/agent-brain/env on a dev machine out of the test.
+        .env("HOME", root)
+        .env("USERPROFILE", root)
         // Nothing is listening here, so the server opens the store itself instead
         // of deferring to a daemon that happens to be running on the dev machine.
         .env("AGENT_BRAIN_URL", "http://127.0.0.1:9")

@@ -249,6 +249,9 @@ fn expand(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         return home.join(rest);
     }
+    if let Some(rest) = path.strip_prefix("~\\") {
+        return home.join(rest);
+    }
     Path::new(path).to_path_buf()
 }
 

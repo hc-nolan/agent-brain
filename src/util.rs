@@ -17,12 +17,20 @@ pub fn env_text(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// The user's home directory: `HOME`, then `USERPROFILE`, then `HOMEDRIVE`+`HOMEPATH`.
+/// The user's home directory: on Windows `USERPROFILE` first (Git Bash sets
+/// `HOME` to a POSIX path), then `HOME`; on Unix `HOME`. `HOMEDRIVE`+`HOMEPATH`
+/// is the last Windows fallback.
 pub fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = env_text("HOME") {
-        return Some(PathBuf::from(home));
+    #[cfg(windows)]
+    {
+        for name in ["USERPROFILE", "HOME"] {
+            if let Some(home) = env_text(name) {
+                return Some(PathBuf::from(home));
+            }
+        }
     }
-    if let Some(home) = env_text("USERPROFILE") {
+    #[cfg(not(windows))]
+    if let Some(home) = env_text("HOME") {
         return Some(PathBuf::from(home));
     }
     let drive = env_text("HOMEDRIVE")?;
@@ -36,7 +44,7 @@ pub fn replace_file(staged: &Path, path: &Path) -> io::Result<()> {
     {
         match fs::rename(staged, path) {
             Ok(()) => Ok(()),
-            Err(_) if path.exists() => {
+            Err(_) if path.exists() && staged.exists() => {
                 fs::remove_file(path)?;
                 fs::rename(staged, path)
             }

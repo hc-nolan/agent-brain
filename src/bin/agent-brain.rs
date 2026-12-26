@@ -626,9 +626,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Before the runtime starts any threads, so setting env vars is sound.
     agent_brain::config::load_env_file();
+    tokio_main();
+}
+
+#[tokio::main]
+async fn tokio_main() {
     if let Err(error) = run().await {
         eprintln!("{error}");
         std::process::exit(1);

@@ -143,6 +143,7 @@ fn needs_a_terminal_unless_told_yes() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-brain"))
         .arg("setup")
         .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
