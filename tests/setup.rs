@@ -44,9 +44,13 @@ fn setup(home: &Path, path: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("PATH", path);
     #[cfg(windows)]
-    for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
+    {
+        // Node's os.homedir() reads USERPROFILE, not HOME.
+        command.env("USERPROFILE", home);
+        for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
         }
     }
     command.output().unwrap()
