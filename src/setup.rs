@@ -246,9 +246,13 @@ impl<R: BufRead> Ask<R> {
 }
 
 fn is_plain(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || "-._~:/?@%+=,[]".contains(c)
-        || (cfg!(windows) && (c == '\\' || c == ' '))
+    c.is_ascii_alphanumeric() || "-._~:/?@%+=,[]".contains(c) || (cfg!(windows) && c == '\\')
+}
+
+/// Windows profile paths may contain spaces; nothing parses the env file by
+/// whitespace, so an unquoted root with spaces is fine there.
+fn is_root_plain(c: char) -> bool {
+    is_plain(c) || (cfg!(windows) && c == ' ')
 }
 
 #[derive(Debug, Default)]
@@ -457,7 +461,7 @@ fn write_settings(env_file: &Path, settings: &Settings) -> Result<()> {
         None => lines.push("AGENT_BRAIN_EMBED=hash".into()),
     }
     if let Some(root) = &settings.root {
-        let root = root.to_str().filter(|root| root.chars().all(is_plain));
+        let root = root.to_str().filter(|root| root.chars().all(is_root_plain));
         let root = root.ok_or("the brain's directory has spaces or special characters")?;
         lines.push(format!("AGENT_BRAIN_ROOT={root}"));
     }
