@@ -209,7 +209,7 @@ pub(crate) fn deleted_worktree(path: &Path) -> Option<PathBuf> {
     }
     let name = holder.file_name()?.to_str()?.strip_suffix(".wt")?;
     let repo = holder.parent()?.join(name);
-    (!name.is_empty() && repo.join(".git").exists()).then_some(repo)
+    (!name.is_empty() && repo.join(".git").exists()).then(|| normalize_path(&repo))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
