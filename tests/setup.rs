@@ -73,8 +73,11 @@ fn sets_up_every_harness_found_and_can_run_again() {
     // JSON escapes Windows backslashes, so compare against the escaped path.
     let escaped = |value: &str| value.replace('\\', "\\\\");
     let claude = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
-    let integrations = home.join(".local/share/agent-brain-integrations");
-    let hook = integrations.join("claude/agent-brain-hook.mjs");
+    let integrations = home
+        .join(".local")
+        .join("share")
+        .join("agent-brain-integrations");
+    let hook = integrations.join("claude").join("agent-brain-hook.mjs");
     assert!(
         claude.contains(&escaped(hook.to_str().unwrap())),
         "{claude}"
