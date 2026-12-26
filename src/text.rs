@@ -81,7 +81,7 @@ pub fn knowledge_line(text: &str, steps: &[String], caveats: &[String]) -> Strin
     format!("{text} -> {}{caveats}", steps.join("; "))
 }
 
-/// Words that make up a confirmation or a routine instruction.
+/// Words too generic to name an entity, used by `mentions_entity`.
 const BOILERPLATE: &[&str] = &[
     "a", "again", "ahead", "all", "and", "commit", "continue", "do", "done", "fix", "go", "good",
     "great", "in", "it", "lgtm", "looks", "merge", "new", "next", "nice", "no", "nope", "now",
@@ -90,16 +90,24 @@ const BOILERPLATE: &[&str] = &[
     "yep", "yes", "you",
 ];
 
+/// Words that only acknowledge or wave on, with the filler around them. A verb
+/// that asks for work ("do", "fix", "push") stays out: it still needs recall.
+const ACKNOWLEDGEMENT: &[&str] = &[
+    "a", "ahead", "all", "continue", "cool", "done", "fine", "go", "good", "great", "it", "lgtm",
+    "looks", "lot", "me", "nice", "no", "nope", "ok", "okay", "please", "proceed", "right", "s",
+    "sounds", "sure", "thank", "thanks", "that", "to", "y", "yeah", "yep", "yes", "you", "yup",
+];
+
 pub fn is_boilerplate(word: &str) -> bool {
     BOILERPLATE.contains(&word)
 }
 
-/// "yes", "merge it", "commit and push": nothing in it says what to remember.
+/// "yes", "looks good", "go ahead": nothing in it says what to remember.
 pub fn is_low_signal(prompt: &str) -> bool {
     prompt
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .all(|word| word.is_empty() || is_boilerplate(word))
+        .all(|word| word.is_empty() || ACKNOWLEDGEMENT.contains(&word))
 }
 
 fn content_words(text: &str) -> HashSet<String> {
@@ -156,13 +164,32 @@ mod tests {
         for prompt in [
             "yes",
             "continue",
-            "merge it",
-            "commit and push",
-            "fix all in new worktree",
+            "Yes, please.",
+            "ok thanks",
+            "looks good",
+            "LGTM!",
+            "go ahead",
+            "that's great",
+            "good to go",
+            "sounds good to me",
+            "ok all good",
+            "it's done",
+            "thanks a lot",
         ] {
             assert!(is_low_signal(prompt), "{prompt}");
         }
         for prompt in [
+            "do it",
+            "fix it",
+            "merge it",
+            "merge the pr",
+            "commit and push",
+            "push the fix",
+            "push again please",
+            "try the fix again",
+            "open a new PR",
+            "fix all in new worktree",
+            "yes, ship it",
             "do ENG-27 in a new worktree",
             "merge the recall changes",
             "turn 12",
