@@ -561,10 +561,11 @@ async fn a_shared_name_means_the_project_that_is_still_there() {
 
     let id = note(&mut brain, "s2", "repo", "Which one is this?").await;
     let marked = brain.set_standing(&id, None, None, true).unwrap();
-    assert_eq!(
-        marked.project.id,
-        kept.canonicalize().unwrap().to_str().unwrap()
-    );
+    // Project ids drop Windows' `\\?\` verbatim prefix.
+    let expected = kept.canonicalize().unwrap();
+    let expected = expected.to_string_lossy();
+    let expected = expected.strip_prefix(r"\\?\").unwrap_or(&expected);
+    assert_eq!(marked.project.id, expected);
 }
 
 #[tokio::test]
