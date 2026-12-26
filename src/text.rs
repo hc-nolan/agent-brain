@@ -81,7 +81,7 @@ pub fn knowledge_line(text: &str, steps: &[String], caveats: &[String]) -> Strin
     format!("{text} -> {}{caveats}", steps.join("; "))
 }
 
-/// Words that make up a confirmation or a routine instruction.
+/// Words too generic to name an entity, used by `mentions_entity`.
 const BOILERPLATE: &[&str] = &[
     "a", "again", "ahead", "all", "and", "commit", "continue", "do", "done", "fix", "go", "good",
     "great", "in", "it", "lgtm", "looks", "merge", "new", "next", "nice", "no", "nope", "now",
@@ -90,12 +90,12 @@ const BOILERPLATE: &[&str] = &[
     "yep", "yes", "you",
 ];
 
-/// Words that only acknowledge or wave on. An action word ("fix", "push", "it")
-/// stays out: a short instruction still needs recall.
+/// Words that only acknowledge or wave on, with the filler around them. A verb
+/// that asks for work ("do", "fix", "push") stays out: it still needs recall.
 const ACKNOWLEDGEMENT: &[&str] = &[
-    "ahead", "continue", "done", "go", "good", "great", "lgtm", "looks", "nice", "no", "nope",
-    "ok", "okay", "please", "proceed", "sounds", "sure", "thank", "thanks", "that", "y", "yeah",
-    "yep", "yes", "you",
+    "a", "ahead", "all", "continue", "cool", "done", "fine", "go", "good", "great", "it", "lgtm",
+    "looks", "lot", "me", "nice", "no", "nope", "ok", "okay", "please", "proceed", "right", "s",
+    "sounds", "sure", "thank", "thanks", "that", "to", "y", "yeah", "yep", "yes", "you", "yup",
 ];
 
 pub fn is_boilerplate(word: &str) -> bool {
@@ -169,6 +169,12 @@ mod tests {
             "looks good",
             "LGTM!",
             "go ahead",
+            "that's great",
+            "good to go",
+            "sounds good to me",
+            "ok all good",
+            "it's done",
+            "thanks a lot",
         ] {
             assert!(is_low_signal(prompt), "{prompt}");
         }
