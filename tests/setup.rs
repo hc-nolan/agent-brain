@@ -70,12 +70,20 @@ fn sets_up_every_harness_found_and_can_run_again() {
     let env_file = home.join(".config/agent-brain/env");
     let env = fs::read_to_string(&env_file).unwrap();
     assert!(env.contains("AGENT_BRAIN_EMBED=hash"), "{env}");
+    // JSON escapes Windows backslashes, so compare against the escaped path.
+    let escaped = |value: &str| value.replace('\\', "\\\\");
     let claude = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
     let integrations = home.join(".local/share/agent-brain-integrations");
     let hook = integrations.join("claude/agent-brain-hook.mjs");
-    assert!(claude.contains(hook.to_str().unwrap()), "{claude}");
+    assert!(
+        claude.contains(&escaped(hook.to_str().unwrap())),
+        "{claude}"
+    );
     let mcp = fs::read_to_string(home.join(".claude.json")).unwrap();
-    assert!(mcp.contains(env!("CARGO_BIN_EXE_agent-brain-mcp")), "{mcp}");
+    assert!(
+        mcp.contains(&escaped(env!("CARGO_BIN_EXE_agent-brain-mcp"))),
+        "{mcp}"
+    );
     assert_eq!(
         fs::read_to_string(integrations.join("binary"))
             .unwrap()
