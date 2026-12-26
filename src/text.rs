@@ -90,16 +90,24 @@ const BOILERPLATE: &[&str] = &[
     "yep", "yes", "you",
 ];
 
+/// Words that only acknowledge or wave on. An action word ("fix", "push", "it")
+/// stays out: a short instruction still needs recall.
+const ACKNOWLEDGEMENT: &[&str] = &[
+    "ahead", "continue", "done", "go", "good", "great", "lgtm", "looks", "nice", "no", "nope",
+    "ok", "okay", "please", "proceed", "sounds", "sure", "thank", "thanks", "that", "y", "yeah",
+    "yep", "yes", "you",
+];
+
 pub fn is_boilerplate(word: &str) -> bool {
     BOILERPLATE.contains(&word)
 }
 
-/// "yes", "merge it", "commit and push": nothing in it says what to remember.
+/// "yes", "looks good", "go ahead": nothing in it says what to remember.
 pub fn is_low_signal(prompt: &str) -> bool {
     prompt
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .all(|word| word.is_empty() || is_boilerplate(word))
+        .all(|word| word.is_empty() || ACKNOWLEDGEMENT.contains(&word))
 }
 
 fn content_words(text: &str) -> HashSet<String> {
@@ -156,13 +164,26 @@ mod tests {
         for prompt in [
             "yes",
             "continue",
-            "merge it",
-            "commit and push",
-            "fix all in new worktree",
+            "Yes, please.",
+            "ok thanks",
+            "looks good",
+            "LGTM!",
+            "go ahead",
         ] {
             assert!(is_low_signal(prompt), "{prompt}");
         }
         for prompt in [
+            "do it",
+            "fix it",
+            "merge it",
+            "merge the pr",
+            "commit and push",
+            "push the fix",
+            "push again please",
+            "try the fix again",
+            "open a new PR",
+            "fix all in new worktree",
+            "yes, ship it",
             "do ENG-27 in a new worktree",
             "merge the recall changes",
             "turn 12",
