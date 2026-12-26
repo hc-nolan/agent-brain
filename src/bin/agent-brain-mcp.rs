@@ -460,6 +460,7 @@ fn tools_value() -> Value {
 
 #[tokio::main]
 async fn main() {
+    agent_brain::config::load_env_file();
     let mut mcp = Mcp::new();
     mcp.remote = find_daemon().await;
 

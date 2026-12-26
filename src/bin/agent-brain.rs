@@ -628,6 +628,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() {
+    agent_brain::config::load_env_file();
     if let Err(error) = run().await {
         eprintln!("{error}");
         std::process::exit(1);

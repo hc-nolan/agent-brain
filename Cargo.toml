@@ -25,6 +25,9 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "io-util", "io-std"] }
 
+[target.'cfg(windows)'.dependencies]
+rpassword = "7"
+
 # What release builds use; see dist-workspace.toml.
 [profile.dist]
 inherits = "release"

@@ -36,11 +36,8 @@ pub fn default_root() -> PathBuf {
     if let Some(value) = crate::util::env_text("XDG_DATA_HOME") {
         return PathBuf::from(value).join("agent-brain");
     }
-    if let Some(home) = crate::util::env_text("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("agent-brain");
+    if let Some(home) = crate::util::home_dir() {
+        return home.join(".local").join("share").join("agent-brain");
     }
     PathBuf::from(".agent-brain")
 }
@@ -67,10 +64,12 @@ struct Places {
 
 impl Places {
     fn from_env() -> Self {
-        let temp = [std::env::temp_dir(), PathBuf::from("/tmp")];
+        let mut temp = vec![std::env::temp_dir()];
+        #[cfg(unix)]
+        temp.push(PathBuf::from("/tmp"));
         Self {
             temp: temp.iter().map(|dir| normalize_path(dir)).collect(),
-            home: crate::util::env_text("HOME").map(|home| normalize_path(Path::new(&home))),
+            home: crate::util::home_dir().map(|home| normalize_path(&home)),
         }
     }
 }
@@ -160,10 +159,11 @@ fn detect_root(dir: &Path, places: &Places) -> Option<PathBuf> {
         }
         current = path.parent();
     }
-    let personal = home.is_some_and(|home| start.starts_with(home) || home.starts_with(&start))
-        || ["/mnt", "/media", "/run/media"]
-            .iter()
-            .any(|media| start.starts_with(media));
+    let mut personal = home.is_some_and(|home| start.starts_with(home) || home.starts_with(&start));
+    #[cfg(unix)]
+    for media in ["/mnt", "/media", "/run/media"] {
+        personal = personal || start.starts_with(media);
+    }
     manifest.or_else(|| (!personal).then_some(start))
 }
 
@@ -208,15 +208,31 @@ pub(crate) fn deleted_worktree(path: &Path) -> Option<PathBuf> {
 
 fn normalize_path(path: &Path) -> PathBuf {
     if let Ok(path) = std::fs::canonicalize(path) {
-        return path;
+        return strip_verbatim(path);
     }
     if let Some(parent) = path.parent()
         && let Ok(parent) = std::fs::canonicalize(parent)
         && let Some(name) = path.file_name()
     {
-        return parent.join(name);
+        return strip_verbatim(parent).join(name);
     }
     path.to_path_buf()
+}
+
+/// Windows canonical paths start with `\\?\`; drop it so project ids are the
+/// paths a person types.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 #[cfg(test)]

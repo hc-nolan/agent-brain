@@ -17,18 +17,22 @@ registerHooks({
 // Stands in for `agent-brain hook`: like the daemon, it gives the rules to a
 // session event and not again with a prompt.
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-brain-opencode-"));
-const fake = path.join(dir, "agent-brain");
-fs.writeFileSync(
-  fake,
-  `#!${process.execPath}
-const request = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const body = `const request = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 const response = { session: request.session, event: request.event };
 if (request.event === "session") response.rules = "RULES";
 if (request.event === "prompt") response.recall = request.prompt === "ok" ? "" : "recall: " + request.prompt;
 console.log(JSON.stringify(response));
-`,
-  { mode: 0o755 },
-);
+`;
+let fake;
+if (process.platform === "win32") {
+  const script = path.join(dir, "fake.cjs");
+  fs.writeFileSync(script, body);
+  fake = path.join(dir, "agent-brain.cmd");
+  fs.writeFileSync(fake, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+} else {
+  fake = path.join(dir, "agent-brain");
+  fs.writeFileSync(fake, `#!${process.execPath}\n${body}`, { mode: 0o755 });
+}
 process.env.AGENT_BRAIN_BIN = fake;
 
 const { default: plugin } = await import("./agent-brain/index.ts");

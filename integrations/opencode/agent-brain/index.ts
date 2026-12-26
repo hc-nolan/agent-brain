@@ -21,14 +21,27 @@ const MAX_TEXT = 8000;
 const MAX_TOOL_TEXT = 4000;
 const MAX_TOOL_INPUT = 300;
 
+function exe(name: string): string {
+  return process.platform === "win32" ? `${name}.exe` : name;
+}
+
 function binary(): string {
   const configured = process.env.AGENT_BRAIN_BIN?.trim();
   if (configured) return configured;
   // `agent-brain setup` records which binary it ran as.
   const record = path.join(os.homedir(), ".local", "share", "agent-brain-integrations", "binary");
   const recorded = fs.existsSync(record) ? [fs.readFileSync(record, "utf8").trim()] : [];
-  const usual = [".local", ".cargo"].map((dir) => path.join(os.homedir(), dir, "bin", "agent-brain"));
-  return [...recorded, ...usual].find((file) => fs.existsSync(file)) ?? "agent-brain";
+  const usual = [".local", ".cargo"].map((dir) => path.join(os.homedir(), dir, "bin", exe("agent-brain")));
+  return [...recorded, ...usual].find((file) => fs.existsSync(file)) ?? exe("agent-brain");
+}
+
+// On Windows a .cmd or a path with spaces only runs through cmd.exe.
+function hookCommand(): { command: string; args: string[]; shell: boolean } {
+  const bin = binary();
+  if (process.platform === "win32") {
+    return { command: `"${bin}" hook`, args: [], shell: true };
+  }
+  return { command: bin, args: ["hook"], shell: false };
 }
 
 function clip(value: unknown, limit: number): string {
@@ -86,7 +99,8 @@ function runHook(request: HookRequest, timeoutMs = 4000): Promise<HookResponse |
       clearTimeout(timer);
       resolve(value);
     };
-    const child = spawn(binary(), ["hook"], { stdio: ["pipe", "pipe", "pipe"] });
+    const cmd = hookCommand();
+    const child = spawn(cmd.command, cmd.args, { shell: cmd.shell, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {

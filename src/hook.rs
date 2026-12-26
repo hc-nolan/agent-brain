@@ -401,7 +401,7 @@ pub async fn drain_spool(brain: &mut Brain, root: &Path) -> usize {
     } else {
         let tmp = path.with_extension("tmp");
         if fs::write(&tmp, remaining.join("\n") + "\n").is_ok() {
-            let _ = fs::rename(tmp, &path);
+            let _ = crate::util::replace_file(&tmp, &path);
         }
     }
     processed
