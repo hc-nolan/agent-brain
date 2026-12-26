@@ -3,6 +3,9 @@
 ## Environment
 
 The CLI, HTTP server and MCP server read the same `AGENT_BRAIN_*` variables.
+`~/.config/agent-brain/env` is loaded at startup on every platform and fills
+in any `AGENT_BRAIN_*` variable that is not already set; on Linux systemd also
+loads it through `EnvironmentFile=`.
 
 | Variable | Meaning |
 | --- | --- |
@@ -180,7 +183,10 @@ running daemon's `POST /v1/hook`):
   durable `hook-spool.jsonl` file that the next local hook or daemon tick drains.
 
 `agent-brain setup` installs the adapters to
-`~/.local/share/agent-brain-integrations` and points each harness at them. The
+`~/.local/share/agent-brain-integrations` and points each harness at them. On
+Linux the daemon runs as a systemd user service. On Windows it gets a launcher
+in the user's Startup folder that runs it hidden through `wscript` at logon;
+the adapters are copied rather than symlinked. The
 Herdr graph mod is separate:
 [agent-brain-graph](https://github.com/hc-nolan/herdr-mods/tree/main/agent-brain-graph)
 in herdr-mods.

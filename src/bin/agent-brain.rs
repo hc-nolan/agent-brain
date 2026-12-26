@@ -39,7 +39,7 @@ fn usage(message: Option<&str>) -> ! {
             "agent-brain <command> [options]",
             "",
             "  setup                                choose models, install the hooks and start the service",
-            "        [--yes] [--no-service]         (take the defaults; leave systemd alone)",
+            "        [--yes] [--no-service]         (take the defaults; leave the background service alone)",
             "  init                                 create the local brain and print its stats",
             "  recall <query>                       recall pointers for a situation",
             "  note <text> --session <id>           keep something (--standing: as a project rule)",
