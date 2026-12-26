@@ -64,9 +64,16 @@ struct Places {
 
 impl Places {
     fn from_env() -> Self {
-        let mut temp = vec![std::env::temp_dir()];
-        #[cfg(unix)]
-        temp.push(PathBuf::from("/tmp"));
+        let temp: Vec<PathBuf> = {
+            #[cfg(unix)]
+            {
+                vec![std::env::temp_dir(), PathBuf::from("/tmp")]
+            }
+            #[cfg(not(unix))]
+            {
+                vec![std::env::temp_dir()]
+            }
+        };
         Self {
             temp: temp.iter().map(|dir| normalize_path(dir)).collect(),
             home: crate::util::home_dir().map(|home| normalize_path(&home)),
@@ -159,11 +166,19 @@ fn detect_root(dir: &Path, places: &Places) -> Option<PathBuf> {
         }
         current = path.parent();
     }
-    let mut personal = home.is_some_and(|home| start.starts_with(home) || home.starts_with(&start));
-    #[cfg(unix)]
-    for media in ["/mnt", "/media", "/run/media"] {
-        personal = personal || start.starts_with(media);
-    }
+    let personal = home.is_some_and(|home| start.starts_with(home) || home.starts_with(&start))
+        || {
+            #[cfg(unix)]
+            {
+                ["/mnt", "/media", "/run/media"]
+                    .iter()
+                    .any(|media| start.starts_with(media))
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
     manifest.or_else(|| (!personal).then_some(start))
 }
 
