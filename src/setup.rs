@@ -935,7 +935,7 @@ mod tests {
         let text = launcher_text(bin);
         assert!(
             text.contains(
-                r#"shell.Run ""C:\Users\u\.cargo\bin\agent-brain.exe"" serve", 0, False"#
+                r#"shell.Run """C:\Users\u\.cargo\bin\agent-brain.exe"" serve", 0, False"#
             ),
             "{text}"
         );

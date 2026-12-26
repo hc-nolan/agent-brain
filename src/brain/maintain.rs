@@ -52,7 +52,11 @@ pub fn compact(
     }
     // Before the brain opens: opening it writes backfills.
     let backup = if apply {
-        Some(back_up_graph(root, &Store::open(&path, None)?)?)
+        {
+            let store = Store::open(&path, None)?;
+            store.checkpoint()?;
+        }
+        Some(back_up_graph(root)?)
     } else {
         None
     };

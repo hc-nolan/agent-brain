@@ -167,18 +167,9 @@ fn detect_root(dir: &Path, places: &Places) -> Option<PathBuf> {
         current = path.parent();
     }
     let personal = home.is_some_and(|home| start.starts_with(home) || home.starts_with(&start))
-        || {
-            #[cfg(unix)]
-            {
-                ["/mnt", "/media", "/run/media"]
-                    .iter()
-                    .any(|media| start.starts_with(media))
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        };
+        || ["/mnt", "/media", "/run/media"]
+            .iter()
+            .any(|media| start.starts_with(media));
     manifest.or_else(|| (!personal).then_some(start))
 }
 
