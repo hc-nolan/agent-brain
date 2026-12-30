@@ -1,6 +1,6 @@
 [package]
 name = "agent-brain"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Agent memory service: an immutable transcript log over SQLite FTS5 and a bitemporal belief graph over Relate"
 license = "MIT"
