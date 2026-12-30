@@ -82,16 +82,29 @@ fn sets_up_every_harness_found_and_can_run_again() {
         claude.contains(&escaped(hook.to_str().unwrap())),
         "{claude}"
     );
+    // Windows runs from a copy, so that the installed programs can be updated.
+    let installed = |built: &str| match cfg!(windows) {
+        true => integrations
+            .join("bin")
+            .join(Path::new(built).file_name().unwrap()),
+        false => PathBuf::from(built),
+    };
     let mcp = fs::read_to_string(home.join(".claude.json")).unwrap();
     assert!(
-        mcp.contains(&escaped(env!("CARGO_BIN_EXE_agent-brain-mcp"))),
+        mcp.contains(&escaped(
+            installed(env!("CARGO_BIN_EXE_agent-brain-mcp"))
+                .to_str()
+                .unwrap()
+        )),
         "{mcp}"
     );
     assert_eq!(
         fs::read_to_string(integrations.join("binary"))
             .unwrap()
             .trim(),
-        env!("CARGO_BIN_EXE_agent-brain")
+        installed(env!("CARGO_BIN_EXE_agent-brain"))
+            .to_str()
+            .unwrap()
     );
     for link in [
         ".pi/agent/extensions/agent-brain",

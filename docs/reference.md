@@ -187,7 +187,10 @@ running daemon's `POST /v1/hook`):
 Linux the daemon runs as a systemd user service. On Windows it gets a launcher
 in the user's Startup folder that runs it hidden through `wscript` at logon
 (a crash stops it until the next logon, or until you run it again); the
-adapters are copied rather than symlinked. The
+adapters are copied rather than symlinked. Windows also cannot overwrite a
+running program, so `setup` runs the daemon, hooks and MCP server from copies in
+that folder and restarts the daemon. Run `setup` after each update; open agent
+sessions keep the old copy until they are restarted. The
 Herdr graph mod is separate:
 [agent-brain-graph](https://github.com/hc-nolan/herdr-mods/tree/main/agent-brain-graph)
 in herdr-mods.

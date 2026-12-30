@@ -66,7 +66,7 @@ pub async fn run(options: SetupOptions) -> Result<()> {
         input: std::io::stdin().lock(),
         yes: options.yes,
     };
-    let env_file = home.join(".config/agent-brain/env");
+    let env_file = home.join(".config").join("agent-brain").join("env");
     let mut failed = false;
     if !options.yes {
         restore_echo_on_interrupt();
@@ -88,8 +88,15 @@ pub async fn run(options: SetupOptions) -> Result<()> {
     }
 
     println!("\nHarnesses");
-    let integrations = home.join(".local/share/agent-brain-integrations");
+    let integrations = home
+        .join(".local")
+        .join("share")
+        .join("agent-brain-integrations");
     write_adapters(&integrations)?;
+    // A running program cannot be overwritten on Windows, so leave the installed
+    // ones free for the next update and run from a copy.
+    #[cfg(windows)]
+    let bin = copy_binaries(&bin, &integrations.join("bin"))?;
     write_file(
         &integrations.join("binary"),
         &format!("{}\n", bin.display()),
@@ -602,6 +609,64 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copies agent-brain and its MCP server into `dir` and returns the copy to run.
+#[cfg(windows)]
+fn copy_binaries(bin: &Path, dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let copy = dir.join(bin.file_name().ok_or("the program has no file name")?);
+    replace_binary(bin, &copy)?;
+    let mcp = format!("agent-brain-mcp{}", std::env::consts::EXE_SUFFIX);
+    let source = bin.with_file_name(&mcp);
+    if source.is_file() {
+        replace_binary(&source, &dir.join(mcp))?;
+    }
+    Ok(copy)
+}
+
+/// A running program cannot be overwritten or removed, but it can be renamed.
+#[cfg(windows)]
+fn replace_binary(from: &Path, to: &Path) -> Result<()> {
+    let new = fs::read(from)?;
+    if fs::read(to).is_ok_and(|current| current == new) {
+        return Ok(());
+    }
+    if to.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        fs::rename(to, to.with_extension(format!("{stamp}.old")))?;
+    }
+    fs::write(to, new)?;
+    // Copies that are no longer running can go.
+    if let Some(dir) = to.parent() {
+        for entry in fs::read_dir(dir)?.flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "old") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends every `agent-brain serve`, so that the next one runs the current copy.
+#[cfg(windows)]
+fn stop_daemons() -> Result<()> {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='agent-brain.exe'\" | \
+         Where-Object {{ $_.ProcessId -ne {} -and $_.CommandLine -match '\\sserve\\b' }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; Wait-Process -Id $_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }}",
+        std::process::id()
+    );
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|error| format!("cannot run powershell to restart the daemon: {error}"))?;
+    if !status.success() {
+        return Err("could not stop the running daemon".into());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn exec_start(bin: &Path) -> String {
     let bin = bin
@@ -819,10 +884,7 @@ async fn start_service<R: BufRead>(
             write_file(&launcher, &text, 0o644)?;
         }
     }
-    if healthy(&url).await {
-        println!("  already running; restart it to pick up this version and these settings");
-        return Ok(());
-    }
+    stop_daemons()?;
     let started = Command::new("wscript")
         .args(["//B", "//Nologo"])
         .arg(&launcher)
@@ -856,6 +918,27 @@ mod tests {
             input: text.as_bytes(),
             yes: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_program_that_is_running() {
+        let dir = TempDir::new("setup-replace");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let running = dir.path().join("running.exe");
+        fs::copy(system.join("PING.EXE"), &running).unwrap();
+        let mut child = Command::new(&running)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let next = dir.path().join("next.exe");
+        fs::write(&next, "next version").unwrap();
+        let replaced = replace_binary(&next, &running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        replaced.unwrap();
+        assert_eq!(fs::read_to_string(&running).unwrap(), "next version");
     }
 
     #[test]
