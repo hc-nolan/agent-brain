@@ -938,3 +938,40 @@ async fn an_automatic_recall_leaves_the_log_out_and_an_asked_one_does_not() {
     let block = response.recall.unwrap_or_default();
     assert!(!block.contains("- log:"), "{block}");
 }
+
+#[tokio::test]
+async fn a_late_reflection_does_not_overrule_what_was_learned_since() {
+    let dir = TempDir::new("late");
+    let llm = Arc::new(Recorder {
+        reply: json!({
+            "reusable": true,
+            "retires": ["K1"],
+            "facts": [{ "text": "The dev server uses port 7000.", "slot": "dev/port" }]
+        }),
+        prompt: Default::default(),
+    });
+    let mut brain = Brain::open(BrainOptions::new(dir.path()).llm(llm.clone())).unwrap();
+    let newer = "The dev server uses port 8000.";
+    let id = slotted(&mut brain, "s1", "alpha", newer, Some("dev/port")).await;
+    let old = EventRow {
+        kind: "user".into(),
+        text: "the dev server uses port 7000".into(),
+        at: Some("2026-01-01T00:00:00.000Z".into()),
+        ..Default::default()
+    };
+    brain
+        .start_session(agent_brain::brain::StartSession {
+            id: Some("s0".into()),
+            project: Some("alpha".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    brain.append_events("s0", &[old]).unwrap();
+    reflect(&mut brain, "s0").await;
+
+    let prompt = llm.prompt.lock().unwrap().clone();
+    assert!(!prompt.contains("EXISTING KNOWLEDGE"), "{prompt}");
+    let query = "MATCH (f:Fact {id: $id}) RETURN f.closedAt IS NULL AS open";
+    let row = brain.store.one(query, &json!({ "id": id })).unwrap();
+    assert_eq!(row.unwrap()["open"], true, "the newer value stands");
+}

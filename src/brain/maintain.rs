@@ -100,9 +100,10 @@ impl Brain {
                 } else {
                     floor
                 };
-                let entries = self
-                    .store
-                    .all(&owned_knowledge(label), &json!({ "project": project.id }))?;
+                let entries = self.store.all(
+                    &owned_knowledge(label),
+                    &json!({ "project": project.id, "until": null }),
+                )?;
                 let mut kept: HashMap<String, (String, bool)> = HashMap::new();
                 for row in &entries {
                     let Some(id) = value_str(row, "id").filter(|id| !retired.contains(id)) else {

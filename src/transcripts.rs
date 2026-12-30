@@ -589,6 +589,16 @@ impl Transcripts {
         )?)
     }
 
+    /// When the session's last primary event happened, if it says.
+    pub fn last_primary_at(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT max(at) FROM events
+             WHERE session_id = ?1 AND kind IN ('user', 'assistant', 'tool')",
+            params![session_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Does the session hold a primary event from outside a subagent run?
     pub fn has_main_primary_event(&self, session_id: &str) -> Result<bool> {
         Ok(self.db.query_row(
