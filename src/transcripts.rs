@@ -478,6 +478,41 @@ impl Transcripts {
         Ok(())
     }
 
+    /// Sessions with unreflected material that went quiet before `idle_before` and
+    /// never said they ended (a closed window or a crash), or went on after ending.
+    /// Not those quiet since before `since`, nor one whose last attempt is newer
+    /// than its last event: that job is queued already, or gave up.
+    pub fn idle_sessions(
+        &self,
+        idle_before: &str,
+        since: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT q.id FROM (
+               SELECT s.id AS id, s.ended_at AS ended_at,
+                      coalesce(s.last_reflected_seq, -1) AS reflected,
+                      (SELECT max(e.seq) FROM events e
+                       WHERE e.session_id = s.id
+                         AND e.kind IN ('user', 'assistant', 'tool')) AS last_seq
+               FROM sessions s
+             ) q
+             JOIN events last ON last.session_id = q.id AND last.seq = q.last_seq
+             WHERE q.last_seq > q.reflected
+               AND last.at < ?1 AND last.at >= ?2
+               AND (q.ended_at IS NULL OR q.ended_at < last.at)
+               AND NOT EXISTS (SELECT 1 FROM encode_queue j
+                               WHERE j.session_id = q.id AND j.requested_at >= last.at)
+               AND EXISTS (SELECT 1 FROM events e
+                           WHERE e.session_id = q.id
+                             AND e.kind IN ('user', 'assistant', 'tool')
+                             AND e.side IS NOT 'subagent')
+             ORDER BY last.at LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![idle_before, since, limit as i64], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn encode_jobs(&self, limit: usize) -> Result<Vec<EncodeJob>> {
         let mut stmt = self.db.prepare(
             "SELECT session_id, requested_at, attempts, last_error

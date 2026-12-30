@@ -1,6 +1,15 @@
+use super::digest::DIGEST_CHARS;
 use super::*;
+use crate::schema::owned_knowledge;
+use crate::text::content_words;
 use regex::Regex;
 use std::sync::LazyLock;
+
+/// Entries from earlier sessions shown to the reflector.
+const MAX_RELATED: usize = 30;
+/// How many of those one reflection may retire: more is likelier a confused model
+/// than a session that overturned that much.
+const MAX_OUTDATED: usize = 8;
 
 impl ReflectionSeed {
     /// Run the model and embeddings without holding the brain's store lock.
@@ -78,6 +87,7 @@ impl ReflectionSeed {
         Ok(ReflectionMaterial {
             session_id: self.session_id,
             at: self.at,
+            related: self.related,
             through_seq: self.through_seq,
             extraction,
         })
@@ -95,11 +105,12 @@ impl Brain {
     /// its store lock while waiting on the LLM.
     pub fn prepare_reflection(&mut self, input: &ReflectInput) -> Result<Option<ReflectionSeed>> {
         self.ensure_session(&input.session_id, None, None, None, None)?;
+        self.settle_project(&input.session_id)?;
         let Some(llm) = self.llm.clone() else {
             return Ok(None);
         };
         let through_seq = self.transcripts.max_primary_seq(&input.session_id)?;
-        let digest = self.digest(&input.session_id, input.max_chars.unwrap_or(8000))?;
+        let digest = self.digest(&input.session_id, input.max_chars.unwrap_or(DIGEST_CHARS))?;
         let session = self
             .transcripts
             .session(&input.session_id)?
@@ -115,14 +126,17 @@ impl Brain {
         };
         let slots = self.known_slots(&project.id)?;
         let claims = self.session_claims(&input.session_id)?;
+        let (existing, related) =
+            self.related_knowledge(&project.id, &input.session_id, &digest)?;
         let prompt = format!(
-            "SESSION: {}\nAGENT: {}\nPROJECT: {}\nCWD: {}\n{}{}\nTRANSCRIPT\n{}",
+            "SESSION: {}\nAGENT: {}\nPROJECT: {}\nCWD: {}\n{}{}{}\nTRANSCRIPT\n{}",
             input.session_id,
             session.agent.as_deref().unwrap_or("unknown"),
             project.name,
             session.cwd.as_deref().unwrap_or(""),
             slots,
             claims,
+            existing,
             digest
         );
         Ok(Some(ReflectionSeed {
@@ -130,6 +144,7 @@ impl Brain {
             at: input.at.clone().unwrap_or_else(now_iso),
             project,
             prompt,
+            related,
             through_seq,
             llm,
             embedder: self.embedder.clone(),
@@ -140,6 +155,7 @@ impl Brain {
         let ReflectionMaterial {
             session_id,
             at,
+            related,
             through_seq,
             extraction,
         } = material;
@@ -158,11 +174,19 @@ impl Brain {
         let facts: Vec<ExtractedFact> = facts.unwrap_or_default();
         let why = why.unwrap_or_default();
         // A later reflection in the same session may mark an earlier claim as no
-        // longer holding; retire only ids this session actually owns and still has
-        // open, so a model cannot retire another project's knowledge. Do this even
-        // when the reflection itself taught nothing else reusable.
+        // longer holding, or one from an earlier session that it was shown. Retire
+        // only those, so a model cannot retire another project's knowledge. Do this
+        // even when the reflection itself taught nothing else reusable.
+        let mut outdated = 0;
         for id in retires {
-            if self.session_owns_open(&session_id, &id)? {
+            if let Some(known) = related.get(id.trim()) {
+                if outdated < MAX_OUTDATED {
+                    outdated += 1;
+                    let reason = format!("outdated by session {session_id}");
+                    // Another reflection may have retired it meanwhile.
+                    let _ = self.retire(known, Some(&reason), None, Some(&at));
+                }
+            } else if self.session_owns_open(&session_id, &id)? {
                 let _ = self.retire(&id, Some("superseded in session"), None, Some(&at));
             }
         }
@@ -367,6 +391,67 @@ impl Brain {
         Ok(format!("\nSESSION CLAIMS\n{}\n", lines.join("\n")))
     }
 
+    /// The project's open knowledge from other sessions that this digest touches, for
+    /// the prompt, and the short key each entry is shown under. Entries are ranked by
+    /// how much of their rarer wording the digest repeats: that needs no embedder,
+    /// and an outdated claim shares its identifiers with whatever outdated it.
+    /// Standing rules are left out, because only a person overrules those.
+    fn related_knowledge(
+        &mut self,
+        project: &str,
+        session_id: &str,
+        digest: &str,
+    ) -> Result<(String, HashMap<String, String>)> {
+        let mut entries: Vec<(String, String, HashSet<String>)> = Vec::new();
+        for label in KNOWLEDGE_LABELS {
+            let rows = self
+                .store
+                .all(&owned_knowledge(label), &json!({ "project": project }))?;
+            for row in &rows {
+                let (Some(id), Some(text)) = (value_str(row, "id"), value_str(row, "text")) else {
+                    continue;
+                };
+                let is_own = id.split('/').nth(1) == Some(session_id);
+                if !is_own && !value_bool(row, "standing").unwrap_or(false) {
+                    let words = content_words(&text);
+                    entries.push((id, text, words));
+                }
+            }
+        }
+        let mut frequency: HashMap<&str, usize> = HashMap::new();
+        for word in entries.iter().flat_map(|(_, _, words)| words) {
+            *frequency.entry(word).or_default() += 1;
+        }
+        let total = entries.len() as f64;
+        let weight = |word: &String| (1.0 + total / frequency[word.as_str()] as f64).ln();
+        let seen = content_words(digest);
+        let mut ranked: Vec<(f64, &str, &str)> = entries
+            .iter()
+            .filter_map(|(id, text, words)| {
+                let shared: Vec<&String> = words.intersection(&seen).collect();
+                if shared.len() < 2 {
+                    return None;
+                }
+                let all: f64 = words.iter().map(weight).sum();
+                let shared: f64 = shared.into_iter().map(weight).sum();
+                Some((shared * shared / all, id.as_str(), text.as_str()))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+        ranked.truncate(MAX_RELATED);
+        if ranked.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut block = String::from("\nEXISTING KNOWLEDGE\n");
+        let mut keys = HashMap::new();
+        for (index, (_, id, text)) in ranked.into_iter().enumerate() {
+            let key = format!("K{}", index + 1);
+            block.push_str(&format!("- {key}: {}\n", collapse(text, 240)));
+            keys.insert(key, id.to_string());
+        }
+        Ok((block, keys))
+    }
+
     fn session_owns_open(&mut self, session_id: &str, id: &str) -> Result<bool> {
         for label in KNOWLEDGE_LABELS {
             let row = self.store.one(
@@ -449,8 +534,12 @@ fn derived_id(prefix: &str, session_id: &str, seq: i64, text: &str) -> String {
     )
 }
 
-/// Whether a fact is about a repository other than the session's project.
+/// Whether a fact is about a repository other than the session's project. A session
+/// in no project has no other: whatever repository it worked on is its subject.
 fn is_external(repository: Option<&str>, project: &Project) -> bool {
+    if project.id.is_empty() || project.id == DEFAULT_PROJECT {
+        return false;
+    }
     let base = |value: &str| {
         let value = value.trim().trim_end_matches('/').trim_end_matches(".git");
         value.rsplit('/').next().unwrap_or(value).to_lowercase()
@@ -610,7 +699,7 @@ Reply with JSON only:
 {
   "reusable": boolean,
   "why": "one sentence",
-  "retires": ["id from SESSION CLAIMS that no longer holds"],
+  "retires": ["id from SESSION CLAIMS or key from EXISTING KNOWLEDGE that no longer holds"],
   "procedures": [{"title": "...", "steps": ["..."], "caveats": ["..."], "repository": null, "about": ["entity/key"], "seq": 12}],
   "doctrines": [{"text": "a durable heuristic or preference", "repository": null, "about": ["entity/key"], "seq": 12}],
   "facts": [{"text": "a stable fact about the project or workflow", "slot": "optional/slot/key", "repository": null, "about": ["entity/key"], "seq": 12}]
@@ -620,7 +709,9 @@ Each item's "seq" is the `#<seq>` number of the digest line that supports it. Us
 
 Do not record transient state: open, unmerged, merged or closed PR status, branch names, commit SHAs, "at the end of this session", session or turn status, temporary processes, keep-warm loops or timers. Keep only durable facts, conventions, methods and pitfalls that will still be true in a future session. If a claim in SESSION CLAIMS no longer holds after what happened later in the session, list its id in "retires" instead of leaving it standing.
 
-PROJECT is the repository this session worked in. Logs also show other repositories: cloned dependencies, prior art, research, web pages, sibling checkouts. For a fact, procedure or doctrine about one of those, set "repository" to its name; never state it as one about PROJECT. That includes what a ticket, note or document read during the session says about another repository. If the log does not show which repository a file or crate belongs to, leave the fact out.
+EXISTING KNOWLEDGE is what earlier sessions recorded. Do not repeat an entry that still holds. When this session's log directly shows that one is now false (the code it describes was changed, the value was replaced, it was found to be wrong), list its key, such as "K3", in "retires", and record what holds now as a new item if it is worth keeping. An entry that is only unmentioned, unverified or narrower stays: leave it out of "retires".
+
+PROJECT is the repository this session worked in. Logs also show other repositories: cloned dependencies, prior art, research, web pages, sibling checkouts. For a fact, procedure or doctrine about one of those, set "repository" to its name; never state it as one about PROJECT. That includes what a ticket, note or document read during the session says about another repository. If the log does not show which repository a file or crate belongs to, leave the fact out. When PROJECT is "general" the session ran outside any repository: name the repository in the text itself.
 
 Use a "slot" for a value that can change, such as a port, a path or a status. When a fact updates one of the KNOWN SLOTS, reuse that slot key exactly, so the old value is closed.
 

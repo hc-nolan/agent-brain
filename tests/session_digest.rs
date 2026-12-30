@@ -268,3 +268,22 @@ fn reflections_are_excluded_and_conversation_survives_long_tool_output() {
         assert!(line.chars().count() <= 400, "tool line too long: {line}");
     }
 }
+
+#[test]
+fn long_turns_are_cut_before_any_turn_is_left_out() {
+    let mut rows = Vec::new();
+    for seq in 0..40 {
+        let kind = if seq % 2 == 0 { "user" } else { "assistant" };
+        let tag = (b'a' + (seq / 2) as u8) as char;
+        let text = format!("turn {tag} {kind} {}", "detail ".repeat(300));
+        rows.push(row(seq, kind, &text, seq / 2, "main"));
+        rows.push(row(100 + seq, "tool", &format!("ran {tag} {kind}"), 0, ""));
+    }
+    let digest = session_digest(&rows, 12_000);
+    for seq in 0..40 {
+        assert!(digest.contains(&format!("#{seq} [")), "#{seq}:\n{digest}");
+    }
+    assert!(digest.contains("ran t assistant"), "tools keep a share");
+    let size = digest.chars().count();
+    assert!((9_000..=12_000).contains(&size), "digest length {size}");
+}

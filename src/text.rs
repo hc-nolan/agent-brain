@@ -110,7 +110,7 @@ pub fn is_low_signal(prompt: &str) -> bool {
         .all(|word| word.is_empty() || ACKNOWLEDGEMENT.contains(&word))
 }
 
-fn content_words(text: &str) -> HashSet<String> {
+pub(crate) fn content_words(text: &str) -> HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() > 1 && !is_stopword(word))

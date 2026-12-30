@@ -495,3 +495,124 @@ async fn multiline_event_text_indexes_words_cleanly_in_fts5() {
         "no JSON-escaped newline should glue `n` onto the word"
     );
 }
+
+fn dated(seq: i64, at: &str, side: Option<&str>) -> EventRow {
+    EventRow {
+        seq,
+        kind: "user".into(),
+        text: "change the layout".into(),
+        at: Some(at.into()),
+        side: side.map(String::from),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_session_that_went_quiet_without_ending_is_queued_once() {
+    let dir = TempDir::new("idle");
+    let mut brain = open(dir.path());
+    let (since, cutoff) = ("2026-01-01T00:00:00.000Z", "2026-01-10T12:00:00.000Z");
+    let quiet = "2026-01-10T11:00:00.000Z";
+    for (session, at, side) in [
+        ("closed-window", quiet, None),
+        ("still-busy", "2026-01-10T12:30:00.000Z", None),
+        ("long-gone", "2025-12-01T00:00:00.000Z", None),
+        ("subagent", quiet, Some("subagent")),
+        ("ended", quiet, None),
+        ("resumed", quiet, None),
+    ] {
+        brain.append_events(session, &[dated(0, at, side)]).unwrap();
+    }
+    for (session, at) in [
+        ("ended", "2026-01-10T11:30:00.000Z"),
+        ("resumed", "2026-01-10T10:00:00.000Z"),
+    ] {
+        let end = agent_brain::brain::EndSession {
+            at: Some(at.into()),
+            ..Default::default()
+        };
+        brain.end_session(session, end).unwrap();
+    }
+
+    assert_eq!(brain.enqueue_idle(cutoff, since, 8).unwrap(), 2);
+    let mut queued: Vec<String> = brain
+        .transcripts
+        .encode_jobs(9)
+        .unwrap()
+        .into_iter()
+        .map(|job| job.session_id)
+        .collect();
+    queued.sort();
+    assert_eq!(queued, ["closed-window", "resumed"]);
+    assert_eq!(
+        brain.enqueue_idle(cutoff, since, 8).unwrap(),
+        0,
+        "a queued or failed job is not queued again"
+    );
+
+    let job = brain.transcripts.encode_requested_at("closed-window");
+    let requested = job.unwrap().unwrap();
+    brain
+        .transcripts
+        .complete_encode("closed-window", &requested)
+        .unwrap();
+    brain
+        .transcripts
+        .set_last_reflected_seq("closed-window", 0)
+        .unwrap();
+    assert_eq!(brain.enqueue_idle(cutoff, since, 8).unwrap(), 0);
+    let later = dated(1, "2026-01-10T11:10:00.000Z", None);
+    brain.append_events("closed-window", &[later]).unwrap();
+    assert_eq!(
+        brain.enqueue_idle(cutoff, since, 8).unwrap(),
+        1,
+        "new turns after a reflection count again"
+    );
+}
+
+#[tokio::test]
+async fn a_general_session_moves_once_its_directory_becomes_a_project() {
+    let dir = TempDir::new("settle");
+    // Nothing under the temp directory is ever a project, so this lives in target/.
+    let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("settle-project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let project = std::fs::canonicalize(&project).unwrap();
+    let mut brain = open(dir.path());
+    brain
+        .start_session(StartSession {
+            id: Some("s1".into()),
+            agent: Some("claude".into()),
+            project: Some("general".into()),
+            cwd: Some(project.to_string_lossy().into()),
+            ..Default::default()
+        })
+        .unwrap();
+    for (text, owner) in [
+        ("Layouts are stored as JSON.", None),
+        ("Beta uses pnpm.", Some("beta")),
+    ] {
+        brain
+            .note(NoteInput {
+                session_id: "s1".into(),
+                text: text.into(),
+                project: owner.map(String::from),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    boundary(&mut brain, "stop", "s1").await;
+
+    let row = brain.transcripts.session("s1").unwrap().unwrap();
+    let name = row.project_name.as_deref();
+    assert_eq!(name, Some("settle-project"), "{row:?}");
+    let id = row.project.unwrap();
+    let facts = |brain: &mut Brain, project: &str| {
+        let graph = brain.graph(50, "knowledge", Some(project)).unwrap();
+        let facts = graph.nodes.into_iter().filter(|node| node.label == "Fact");
+        facts.map(|node| node.text).collect::<Vec<_>>()
+    };
+    assert_eq!(facts(&mut brain, &id), ["Layouts are stored as JSON."]);
+    assert_eq!(facts(&mut brain, "beta"), ["Beta uses pnpm."]);
+    assert!(facts(&mut brain, "general").is_empty());
+}

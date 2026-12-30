@@ -3,8 +3,13 @@ use super::*;
 /// Tool outputs are the bulk of a long session. A digest line keeps what the
 /// tool did, not the whole dump, so conversation turns still fit the budget.
 const MAX_TOOL_GIST_CHARS: usize = 300;
-/// User prompts and assistant replies may be long, but not a whole transcript.
 const MAX_GIST_CHARS: usize = 600;
+/// User prompts and assistant replies may be long, but not a whole transcript.
+const MAX_TURN_CHARS: usize = 2000;
+/// Turns are cut to fit the budget before any is left out, but not below this.
+const MIN_TURN_CHARS: usize = 160;
+/// The digest budget when the caller names none.
+pub(super) const DIGEST_CHARS: usize = 24_000;
 
 /// What the reflector is shown of a session: the shape of it, then one
 /// representative moment per gist. Repetitive tool output and bookkeeping
@@ -37,11 +42,6 @@ pub fn session_digest(rows: &[EventRow], max_chars: usize) -> String {
     }
     let shape = shape_parts.join("\n");
 
-    struct Gist {
-        line: String,
-        n: usize,
-        priority: u8,
-    }
     let mut gists: Vec<Gist> = Vec::new();
     let mut gist_index: HashMap<String, usize> = HashMap::new();
     for row in &rows {
@@ -93,6 +93,8 @@ pub fn session_digest(rows: &[EventRow], max_chars: usize) -> String {
             .unwrap_or_default();
         let text = if is_tool {
             collapse(&row.text, MAX_TOOL_GIST_CHARS)
+        } else if is_conversation {
+            collapse(&row.text, MAX_TURN_CHARS)
         } else {
             collapse(&row.text, MAX_GIST_CHARS)
         };
@@ -108,6 +110,7 @@ pub fn session_digest(rows: &[EventRow], max_chars: usize) -> String {
 
     let header = format!("{shape}\n\nmoments:\n");
     let mut budget = max_chars.saturating_sub(header.chars().count());
+    fit_turns(&mut gists, budget);
     let mut out: Vec<String> = Vec::new();
     // Spend the budget tier by tier: conversation turns survive even when a
     // session has hundreds of tool outputs that would otherwise fill the stride.
@@ -137,6 +140,39 @@ pub fn session_digest(rows: &[EventRow], max_chars: usize) -> String {
         }
     }
     format!("{header}{}", out.join("\n"))
+}
+
+struct Gist {
+    line: String,
+    n: usize,
+    priority: u8,
+}
+
+/// Cut the longest conversation turns to one common width at which all of them fit,
+/// leaving the other events up to a third of the budget. A clipped turn still says
+/// what it was about; a skipped one may be the correction that mattered.
+fn fit_turns(gists: &mut [Gist], budget: usize) {
+    // A newline and a repeat count come on top of the line.
+    let size = |gist: &Gist| gist.line.chars().count() + 8;
+    let others: usize = gists.iter().filter(|g| g.priority > 0).map(size).sum();
+    let share = budget - others.min(budget / 3);
+    let turns: Vec<usize> = gists.iter().filter(|g| g.priority == 0).map(size).collect();
+    let fits = |width: usize| turns.iter().map(|size| size.min(&width)).sum::<usize>() <= share;
+    let (mut low, mut high) = (MIN_TURN_CHARS, MAX_TURN_CHARS + 100);
+    if fits(high) {
+        return;
+    }
+    while low + 1 < high {
+        let middle = (low + high) / 2;
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    for gist in gists.iter_mut().filter(|gist| gist.priority == 0) {
+        gist.line = collapse(&gist.line, low - 8);
+    }
 }
 
 /// Indices of entries that fit `budget`, sampled evenly across the whole list

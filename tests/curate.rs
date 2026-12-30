@@ -830,3 +830,111 @@ async fn recall_draws_on_linked_projects_and_says_so() {
     let whole = recall(&mut brain, "v1", query).await;
     assert!(whole.block.contains("[component v2]"), "{}", whole.block);
 }
+
+#[tokio::test]
+async fn a_general_session_keeps_what_it_learned_about_a_repository() {
+    let dir = TempDir::new("general");
+    let mut brain = open(
+        dir.path(),
+        vec![json!({
+            "reusable": true,
+            "facts": [{"text": "planner serves on port 7000", "repository": "planner"}]
+        })],
+    );
+    note(&mut brain, "s0", "general", "Start.").await;
+    reflect(&mut brain, "s0").await;
+    let graph = format!("{:?}", brain.graph(50, "all", Some("general")).unwrap());
+    assert!(graph.contains("port 7000"), "{graph}");
+}
+
+/// Answers with a fixed reply and keeps the prompt it was given.
+struct Recorder {
+    reply: Value,
+    prompt: std::sync::Mutex<String>,
+}
+
+#[async_trait]
+impl agent_brain::llm::Llm for Recorder {
+    fn id(&self) -> &str {
+        "recorder"
+    }
+    async fn json(&self, _: &str, user: &str) -> Result<Value, agent_brain::llm::LlmError> {
+        *self.prompt.lock().unwrap() = user.into();
+        Ok(self.reply.clone())
+    }
+    async fn text(&self, _: &str, _: &str) -> Result<String, agent_brain::llm::LlmError> {
+        Ok(String::new())
+    }
+    fn usage(&self) -> agent_brain::llm::Usage {
+        Default::default()
+    }
+}
+
+#[tokio::test]
+async fn reflection_can_retire_what_it_was_shown_from_an_earlier_session() {
+    let dir = TempDir::new("outdated");
+    let llm = Arc::new(Recorder {
+        reply: json!({ "reusable": false, "retires": ["K1", "K2", "K9"] }),
+        prompt: Default::default(),
+    });
+    let mut brain = Brain::open(BrainOptions::new(dir.path()).llm(llm.clone())).unwrap();
+    let old = "is_low_signal skips recall for every BOILERPLATE word.";
+    let rule = "Keep is_low_signal and BOILERPLATE in src/text.rs.";
+    let old_id = note(&mut brain, "s0", "alpha", old).await;
+    let rule_id = note(&mut brain, "s0", "alpha", rule).await;
+    let other_id = note(&mut brain, "s0", "beta", old).await;
+    let apart_id = note(&mut brain, "s0", "alpha", "Deploys need the VPN.").await;
+    brain.set_standing(&rule_id, None, None, true).unwrap();
+    let log = EventRow {
+        kind: "user".into(),
+        text: "is_low_signal no longer reads BOILERPLATE; recall runs for those".into(),
+        ..Default::default()
+    };
+    brain
+        .start_session(agent_brain::brain::StartSession {
+            id: Some("s1".into()),
+            project: Some("alpha".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    brain.append_events("s1", &[log]).unwrap();
+    reflect(&mut brain, "s1").await;
+
+    let prompt = llm.prompt.lock().unwrap().clone();
+    let shown = prompt.split("EXISTING KNOWLEDGE\n").nth(1).unwrap();
+    let shown = shown.split("\nTRANSCRIPT").next().unwrap().trim();
+    assert_eq!(shown, format!("- K1: {old}"), "{prompt}");
+    for (id, open) in [
+        (old_id, false),
+        (rule_id, true),
+        (other_id, true),
+        (apart_id, true),
+    ] {
+        let query = "MATCH (f:Fact {id: $id}) RETURN f.closedAt IS NULL AS open";
+        let row = brain.store.one(query, &json!({ "id": id })).unwrap();
+        assert_eq!(row.unwrap()["open"], open, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_recall_leaves_the_log_out_and_an_asked_one_does_not() {
+    let dir = TempDir::new("no-log");
+    let mut brain = open(dir.path(), vec![]);
+    let log = EventRow {
+        kind: "user".into(),
+        text: "the sprocket calibration needs a torque wrench".into(),
+        ..Default::default()
+    };
+    note(&mut brain, "s0", "alpha", "Start.").await;
+    brain
+        .append_events("s0", &[EventRow { seq: 5, ..log }])
+        .unwrap();
+    let query = "sprocket calibration torque";
+    let asked = recall(&mut brain, "alpha", query).await;
+    assert!(asked.block.contains("- log:"), "{asked:?}");
+    let response = process(&mut brain, prompt("s1", "alpha", query))
+        .await
+        .unwrap();
+    let block = response.recall.unwrap_or_default();
+    assert!(!block.contains("- log:"), "{block}");
+}
