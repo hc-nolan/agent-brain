@@ -317,10 +317,12 @@ pub fn duplicate_candidates(label: &str) -> String {
 }
 
 /// One project's open knowledge, oldest first.
+/// `$until` leaves out what was recorded later; null takes all.
 pub fn owned_knowledge(label: &str) -> String {
     format!(
         "MATCH (:Project {{id: $project}})<-[:IN_PROJECT]-(n:{label})
          WHERE n.closedAt IS NULL
+           AND n.recordedAt <= datetime(coalesce($until, '9999-12-31T00:00:00Z'))
          RETURN n.id AS id, coalesce(n.title, n.text) AS text, n.slot AS slot,
                 coalesce(n.steps, []) AS steps,
                 EXISTS {{ MATCH (n)-[:STANDING_IN]->(:Project) }} AS standing

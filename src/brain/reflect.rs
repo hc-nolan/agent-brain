@@ -126,8 +126,18 @@ impl Brain {
         };
         let slots = self.known_slots(&project.id)?;
         let claims = self.session_claims(&input.session_id)?;
+        // What a session taught dates from when it happened, however late it is
+        // reflected on: an old session must not overrule what was learned since.
+        let at = match &input.at {
+            Some(at) => at.clone(),
+            None => self
+                .transcripts
+                .last_primary_at(&input.session_id)?
+                .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                .unwrap_or_else(now_iso),
+        };
         let (existing, related) =
-            self.related_knowledge(&project.id, &input.session_id, &digest)?;
+            self.related_knowledge(&project.id, &input.session_id, &digest, &at)?;
         let prompt = format!(
             "SESSION: {}\nAGENT: {}\nPROJECT: {}\nCWD: {}\n{}{}{}\nTRANSCRIPT\n{}",
             input.session_id,
@@ -141,7 +151,7 @@ impl Brain {
         );
         Ok(Some(ReflectionSeed {
             session_id: input.session_id.clone(),
-            at: input.at.clone().unwrap_or_else(now_iso),
+            at,
             project,
             prompt,
             related,
@@ -391,22 +401,25 @@ impl Brain {
         Ok(format!("\nSESSION CLAIMS\n{}\n", lines.join("\n")))
     }
 
-    /// The project's open knowledge from other sessions that this digest touches, for
-    /// the prompt, and the short key each entry is shown under. Entries are ranked by
-    /// how much of their rarer wording the digest repeats: that needs no embedder,
-    /// and an outdated claim shares its identifiers with whatever outdated it.
+    /// The open knowledge other sessions of the project recorded by `until` that this
+    /// digest touches, for the prompt, and the short key each entry is shown under.
+    /// Entries are ranked by how much of their rarer wording the digest repeats: that
+    /// needs no embedder, and an outdated claim shares its identifiers with whatever
+    /// outdated it.
     /// Standing rules are left out, because only a person overrules those.
     fn related_knowledge(
         &mut self,
         project: &str,
         session_id: &str,
         digest: &str,
+        until: &str,
     ) -> Result<(String, HashMap<String, String>)> {
         let mut entries: Vec<(String, String, HashSet<String>)> = Vec::new();
         for label in KNOWLEDGE_LABELS {
-            let rows = self
-                .store
-                .all(&owned_knowledge(label), &json!({ "project": project }))?;
+            let rows = self.store.all(
+                &owned_knowledge(label),
+                &json!({ "project": project, "until": until }),
+            )?;
             for row in &rows {
                 let (Some(id), Some(text)) = (value_str(row, "id"), value_str(row, "text")) else {
                     continue;
