@@ -249,13 +249,57 @@ fn expand(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         return home.join(rest);
     }
+    if let Some(rest) = path.strip_prefix("~\\") {
+        return home.join(rest);
+    }
     Path::new(path).to_path_buf()
 }
 
 fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
+    crate::util::home_dir().unwrap_or_else(|| PathBuf::from("~"))
+}
+
+/// Load `~/.config/agent-brain/env` into the environment without overriding
+/// variables that are already set. systemd reads this file itself; on Windows
+/// nothing else does, so the daemon and the CLI read it the same way.
+pub fn load_env_file() {
+    let Some(home) = crate::util::home_dir() else {
+        return;
+    };
+    load_env_file_at(&home.join(".config/agent-brain/env"));
+}
+
+fn load_env_file_at(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key.starts_with("AGENT_BRAIN_") || env::var_os(key).is_some() {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+            })
+            .unwrap_or(value);
+        // SAFETY: called at startup before other threads read the environment.
+        unsafe {
+            env::set_var(key, value);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +350,33 @@ mod tests {
         assert_eq!(secret(&file_name).unwrap().as_deref(), Some("whole-file"));
         unsafe {
             env::remove_var(format!("{file_name}_FILE"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_file_sets_missing_variables_and_keeps_existing_ones() {
+        let dir = env::temp_dir().join(format!("agent-brain-envfile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = unique_env("FILE_SET");
+        let present = unique_env("FILE_PRESENT");
+        unsafe {
+            env::remove_var(&missing);
+            env::set_var(&present, "from-env");
+        }
+        let path = dir.join("env");
+        fs::write(
+            &path,
+            format!("# comment\n{missing}=from-file\n{present}=from-file\nPATH=nope\n"),
+        )
+        .unwrap();
+        load_env_file_at(&path);
+        assert_eq!(env::var(&missing).unwrap(), "from-file");
+        assert_eq!(env::var(&present).unwrap(), "from-env");
+        assert_ne!(env::var("PATH").unwrap_or_default(), "nope");
+        unsafe {
+            env::remove_var(&missing);
+            env::remove_var(&present);
         }
         let _ = fs::remove_dir_all(&dir);
     }

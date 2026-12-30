@@ -39,7 +39,7 @@ fn usage(message: Option<&str>) -> ! {
             "agent-brain <command> [options]",
             "",
             "  setup                                choose models, install the hooks and start the service",
-            "        [--yes] [--no-service]         (take the defaults; leave systemd alone)",
+            "        [--yes] [--no-service]         (take the defaults; leave the background service alone)",
             "  init                                 create the local brain and print its stats",
             "  recall <query>                       recall pointers for a situation",
             "  note <text> --session <id>           keep something (--standing: as a project rule)",
@@ -626,8 +626,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn main() {
+    // Before the runtime starts any threads, so setting env vars is sound.
+    agent_brain::config::load_env_file();
+    tokio_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn tokio_main() {
     if let Err(error) = run().await {
         eprintln!("{error}");
         std::process::exit(1);

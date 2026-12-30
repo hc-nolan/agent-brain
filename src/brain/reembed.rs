@@ -65,7 +65,12 @@ pub async fn reembed(root: &std::path::Path, embedder: Arc<dyn Embedder>) -> Res
         replaced.push((label, rows));
     }
 
-    let backup = back_up_graph(root, &store)?;
+    // Windows byte-range locks make copying an open store fail, so close it
+    // after the checkpoint and reopen it for the rewrite.
+    store.checkpoint()?;
+    drop(store);
+    let backup = back_up_graph(root)?;
+    let mut store = Store::open(&path, None)?;
     store.replace_embeddings(embedder.id(), embedder.dim() as i64, &replaced)?;
     let count = |label: &str| {
         replaced
@@ -85,9 +90,9 @@ pub async fn reembed(root: &std::path::Path, embedder: Arc<dyn Embedder>) -> Res
     })
 }
 
-/// Copy the graph aside before rewriting it.
-pub(super) fn back_up_graph(root: &std::path::Path, store: &Store) -> Result<std::path::PathBuf> {
-    store.checkpoint()?;
+/// Copy the graph aside before rewriting it. Callers checkpoint and close the
+/// store first: Windows byte-range locks make copying an open file fail.
+pub(super) fn back_up_graph(root: &std::path::Path) -> Result<std::path::PathBuf> {
     let backup = root.join(format!(
         "graph.rl.bak-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ")

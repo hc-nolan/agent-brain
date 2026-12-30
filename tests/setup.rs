@@ -5,6 +5,7 @@ mod common;
 
 use common::TempDir;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -12,30 +13,47 @@ use std::process::{Command, Output};
 fn stub_path(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
     let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("node"))
+        .map(|dir| dir.join(node_name))
         .find(|path| path.is_file())
         .expect("node is needed for the Claude Code adapter");
+    #[cfg(unix)]
     symlink(node, bin.join("node")).unwrap();
-    let systemctl = bin.join("systemctl");
-    fs::write(
-        &systemctl,
-        "#!/bin/sh\necho \"$@\" >>\"$HOME/systemctl.log\"\n[ \"$2\" != is-active ] || exit 3\n[ \"$2\" != enable ] || { echo refused >&2; exit 1; }\n",
-    )
-    .unwrap();
-    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(windows)]
+    fs::copy(node, bin.join("node.exe")).unwrap();
+    #[cfg(unix)]
+    {
+        let systemctl = bin.join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\necho \"$@\" >>\"$HOME/systemctl.log\"\n[ \"$2\" != is-active ] || exit 3\n[ \"$2\" != enable ] || { echo refused >&2; exit 1; }\n",
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     bin
 }
 
 fn setup(home: &Path, path: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent-brain"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-brain"));
+    command
         .arg("setup")
         .args(args)
         .env_clear()
         .env("HOME", home)
-        .env("PATH", path)
-        .output()
-        .unwrap()
+        .env("PATH", path);
+    #[cfg(windows)]
+    {
+        // Node's os.homedir() reads USERPROFILE, not HOME.
+        command.env("USERPROFILE", home);
+        for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    }
+    command.output().unwrap()
 }
 
 #[test]
@@ -52,17 +70,41 @@ fn sets_up_every_harness_found_and_can_run_again() {
     let env_file = home.join(".config/agent-brain/env");
     let env = fs::read_to_string(&env_file).unwrap();
     assert!(env.contains("AGENT_BRAIN_EMBED=hash"), "{env}");
+    // JSON escapes Windows backslashes, so compare against the escaped path.
+    let escaped = |value: &str| value.replace('\\', "\\\\");
     let claude = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
-    let integrations = home.join(".local/share/agent-brain-integrations");
-    let hook = integrations.join("claude/agent-brain-hook.mjs");
-    assert!(claude.contains(hook.to_str().unwrap()), "{claude}");
+    let integrations = home
+        .join(".local")
+        .join("share")
+        .join("agent-brain-integrations");
+    let hook = integrations.join("claude").join("agent-brain-hook.mjs");
+    assert!(
+        claude.contains(&escaped(hook.to_str().unwrap())),
+        "{claude}"
+    );
+    // Windows runs from a copy, so that the installed programs can be updated.
+    let installed = |built: &str| match cfg!(windows) {
+        true => integrations
+            .join("bin")
+            .join(Path::new(built).file_name().unwrap()),
+        false => PathBuf::from(built),
+    };
     let mcp = fs::read_to_string(home.join(".claude.json")).unwrap();
-    assert!(mcp.contains(env!("CARGO_BIN_EXE_agent-brain-mcp")), "{mcp}");
+    assert!(
+        mcp.contains(&escaped(
+            installed(env!("CARGO_BIN_EXE_agent-brain-mcp"))
+                .to_str()
+                .unwrap()
+        )),
+        "{mcp}"
+    );
     assert_eq!(
         fs::read_to_string(integrations.join("binary"))
             .unwrap()
             .trim(),
-        env!("CARGO_BIN_EXE_agent-brain")
+        installed(env!("CARGO_BIN_EXE_agent-brain"))
+            .to_str()
+            .unwrap()
     );
     for link in [
         ".pi/agent/extensions/agent-brain",
@@ -70,6 +112,7 @@ fn sets_up_every_harness_found_and_can_run_again() {
     ] {
         assert!(home.join(link).join("index.ts").is_file(), "{link}");
     }
+    #[cfg(unix)]
     assert!(!home.join("systemctl.log").exists());
 
     fs::write(&env_file, "AGENT_BRAIN_EMBED=none\n").unwrap();
@@ -85,6 +128,7 @@ fn sets_up_every_harness_found_and_can_run_again() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn reports_a_service_that_cannot_be_enabled() {
     let dir = TempDir::new("setup-service");
@@ -112,6 +156,7 @@ fn needs_a_terminal_unless_told_yes() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-brain"))
         .arg("setup")
         .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();

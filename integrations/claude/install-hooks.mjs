@@ -45,10 +45,11 @@ if (!mcpConfigPath && !customSettings) {
 }
 
 function findMcpBin() {
+  const exe = process.platform === "win32" ? ".exe" : "";
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin")];
   return dirs
     .filter((dir) => path.isAbsolute(dir))
-    .map((dir) => path.join(dir, "agent-brain-mcp"))
+    .map((dir) => path.join(dir, `agent-brain-mcp${exe}`))
     .find((file) => fs.existsSync(file));
 }
 
@@ -97,6 +98,10 @@ function registerMcp() {
 }
 
 function shellQuote(value) {
+  if (process.platform === "win32") {
+    // cmd.exe and Git Bash both read double quotes; single quotes mean nothing to cmd.
+    return `"${value}"`;
+  }
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 

@@ -11,14 +11,18 @@ use crate::workspace::default_root;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(unix)]
 const SERVICE: &str = "agent-brain.service";
 /// Word matching, as `AGENT_BRAIN_EMBED=hash` gives by default.
 const HASH_DIM: usize = 256;
@@ -55,13 +59,14 @@ pub async fn run(options: SetupOptions) -> Result<()> {
     if !options.yes && !std::io::stdin().is_terminal() {
         return Err("setup asks questions; run it in a terminal, or pass --yes".into());
     }
-    let home = PathBuf::from(crate::util::env_text("HOME").ok_or("HOME is not set")?);
+    let home = crate::util::home_dir()
+        .ok_or("cannot find the home directory (HOME or USERPROFILE is not set)")?;
     let bin = std::env::current_exe()?;
     let mut ask = Ask {
         input: std::io::stdin().lock(),
         yes: options.yes,
     };
-    let env_file = home.join(".config/agent-brain/env");
+    let env_file = home.join(".config").join("agent-brain").join("env");
     let mut failed = false;
     if !options.yes {
         restore_echo_on_interrupt();
@@ -83,8 +88,15 @@ pub async fn run(options: SetupOptions) -> Result<()> {
     }
 
     println!("\nHarnesses");
-    let integrations = home.join(".local/share/agent-brain-integrations");
+    let integrations = home
+        .join(".local")
+        .join("share")
+        .join("agent-brain-integrations");
     write_adapters(&integrations)?;
+    // A running program cannot be overwritten on Windows, so leave the installed
+    // ones free for the next update and run from a copy.
+    #[cfg(windows)]
+    let bin = copy_binaries(&bin, &integrations.join("bin"))?;
     write_file(
         &integrations.join("binary"),
         &format!("{}\n", bin.display()),
@@ -144,6 +156,7 @@ pub async fn run(options: SetupOptions) -> Result<()> {
 }
 
 /// Ctrl-C at the key prompt would otherwise leave the terminal silent.
+#[cfg(unix)]
 fn restore_echo_on_interrupt() {
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -154,6 +167,10 @@ fn restore_echo_on_interrupt() {
     });
 }
 
+#[cfg(not(unix))]
+fn restore_echo_on_interrupt() {}
+
+#[cfg(unix)]
 fn stty(mode: &str) {
     let _ = Command::new("stty")
         .arg(mode)
@@ -218,16 +235,31 @@ impl<R: BufRead> Ask<R> {
     fn hidden(&mut self, question: &str) -> Result<String> {
         print!("  {question}: ");
         std::io::stdout().flush()?;
-        stty("-echo");
-        let value = self.read();
-        stty("echo");
-        println!();
-        value
+        #[cfg(unix)]
+        {
+            stty("-echo");
+            let value = self.read();
+            stty("echo");
+            println!();
+            value
+        }
+        #[cfg(not(unix))]
+        {
+            let value = rpassword::read_password()
+                .map_err(|error| format!("cannot read the key: {error}"))?;
+            Ok(value.trim().to_string())
+        }
     }
 }
 
 fn is_plain(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-._~:/?@%+=,[]".contains(c)
+    c.is_ascii_alphanumeric() || "-._~:/?@%+=,[]".contains(c) || (cfg!(windows) && c == '\\')
+}
+
+/// Windows profile paths may contain spaces; nothing parses the env file by
+/// whitespace, so an unquoted root with spaces is fine there.
+fn is_root_plain(c: char) -> bool {
+    is_plain(c) || (cfg!(windows) && c == ' ')
 }
 
 #[derive(Debug, Default)]
@@ -376,8 +408,8 @@ async fn fit_store<R: BufRead>(
     if !graph.is_file() {
         return Ok(());
     }
-    if !options.no_service && service_active() {
-        systemctl(&["stop", SERVICE])?;
+    if !options.no_service {
+        stop_service()?;
     }
     let dim = {
         let mut store = Store::open(&graph, None).map_err(|error| {
@@ -436,7 +468,7 @@ fn write_settings(env_file: &Path, settings: &Settings) -> Result<()> {
         None => lines.push("AGENT_BRAIN_EMBED=hash".into()),
     }
     if let Some(root) = &settings.root {
-        let root = root.to_str().filter(|root| root.chars().all(is_plain));
+        let root = root.to_str().filter(|root| root.chars().all(is_root_plain));
         let root = root.ok_or("the brain's directory has spaces or special characters")?;
         lines.push(format!("AGENT_BRAIN_ROOT={root}"));
     }
@@ -452,13 +484,17 @@ fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
     name.push(".new");
     let staged = PathBuf::from(name);
     let _ = fs::remove_file(&staged);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&staged)?
-        .write_all(text.as_bytes())?;
-    fs::rename(&staged, path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(&staged)?.write_all(text.as_bytes())?;
+    crate::util::replace_file(&staged, path)?;
     Ok(())
 }
 
@@ -508,7 +544,7 @@ fn harnesses(home: &Path) -> [Harness; 3] {
 }
 
 fn install_claude(integrations: &Path, bin: &Path) -> Result<()> {
-    let mcp = bin.with_file_name("agent-brain-mcp");
+    let mcp = bin.with_file_name(format!("agent-brain-mcp{}", std::env::consts::EXE_SUFFIX));
     if !mcp.is_file() {
         return Err(format!("{} is missing", mcp.display()).into());
     }
@@ -524,6 +560,7 @@ fn install_claude(integrations: &Path, bin: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn install_link(link: &Path, target: &Path) -> Result<()> {
     match fs::symlink_metadata(link) {
         Ok(found) if !found.is_symlink() => {
@@ -540,6 +577,97 @@ fn install_link(link: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows has no directory symlinks without elevation, so the adapters are copied.
+#[cfg(not(unix))]
+fn install_link(link: &Path, target: &Path) -> Result<()> {
+    if let Some(found) = fs::symlink_metadata(link).ok()
+        && !found.is_dir()
+        && !found.is_symlink()
+    {
+        return Err(format!("{} is not a directory; left alone", link.display()).into());
+    }
+    if let Some(dir) = link.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    copy_dir(target, link)
+}
+
+#[cfg(not(unix))]
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir(&path, &dest)?;
+        } else if fs::read(&dest).ok() != Some(fs::read(&path)?) {
+            let _ = fs::remove_file(&dest);
+            fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies agent-brain and its MCP server into `dir` and returns the copy to run.
+#[cfg(windows)]
+fn copy_binaries(bin: &Path, dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let copy = dir.join(bin.file_name().ok_or("the program has no file name")?);
+    replace_binary(bin, &copy)?;
+    let mcp = format!("agent-brain-mcp{}", std::env::consts::EXE_SUFFIX);
+    let source = bin.with_file_name(&mcp);
+    if source.is_file() {
+        replace_binary(&source, &dir.join(mcp))?;
+    }
+    Ok(copy)
+}
+
+/// A running program cannot be overwritten or removed, but it can be renamed.
+#[cfg(windows)]
+fn replace_binary(from: &Path, to: &Path) -> Result<()> {
+    let new = fs::read(from)?;
+    if fs::read(to).is_ok_and(|current| current == new) {
+        return Ok(());
+    }
+    if to.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        fs::rename(to, to.with_extension(format!("{stamp}.old")))?;
+    }
+    fs::write(to, new)?;
+    // Copies that are no longer running can go.
+    if let Some(dir) = to.parent() {
+        for entry in fs::read_dir(dir)?.flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "old") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends every `agent-brain serve`, so that the next one runs the current copy.
+#[cfg(windows)]
+fn stop_daemons() -> Result<()> {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='agent-brain.exe'\" | \
+         Where-Object {{ $_.ProcessId -ne {} -and $_.CommandLine -match '\\sserve\\b' }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force; Wait-Process -Id $_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }}",
+        std::process::id()
+    );
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|error| format!("cannot run powershell to restart the daemon: {error}"))?;
+    if !status.success() {
+        return Err("could not stop the running daemon".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn exec_start(bin: &Path) -> String {
     let bin = bin
         .display()
@@ -551,6 +679,7 @@ fn exec_start(bin: &Path) -> String {
     format!("ExecStart=\"{bin}\" serve")
 }
 
+#[cfg(unix)]
 fn unit(bin: &Path) -> String {
     let start = exec_start(bin);
     format!(
@@ -561,6 +690,7 @@ fn unit(bin: &Path) -> String {
 
 /// Points an existing unit at this binary, leaving the rest as its owner has it.
 /// None when it already runs it.
+#[cfg(unix)]
 fn repointed(unit: &str, home: &Path, bin: &Path) -> Option<String> {
     let current = unit.lines().find(|line| line.starts_with("ExecStart="))?;
     let command = current.trim_start_matches("ExecStart=").replace('"', "");
@@ -571,12 +701,18 @@ fn repointed(unit: &str, home: &Path, bin: &Path) -> Option<String> {
     Some(unit.replacen(current, &exec_start(bin), 1))
 }
 
+#[cfg(unix)]
 fn by_hand(bin: &Path, env_file: &Path) -> String {
     format!(
         "set -a; . {}; set +a; {} serve",
         env_file.display(),
         bin.display()
     )
+}
+
+#[cfg(windows)]
+fn by_hand(bin: &Path, _env_file: &Path) -> String {
+    format!("\"{}\" serve", bin.display())
 }
 
 /// The address the daemon will use, from the settings it is started with.
@@ -613,6 +749,7 @@ async fn healthy(url: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn systemctl(args: &[&str]) -> Result<()> {
     let output = Command::new("systemctl")
         .arg("--user")
@@ -629,10 +766,27 @@ fn systemctl(args: &[&str]) -> Result<()> {
     .into())
 }
 
+#[cfg(unix)]
 fn service_active() -> bool {
     systemctl(&["is-active", "--quiet", SERVICE]).is_ok()
 }
 
+/// Stops the daemon before a store rebuild, where there is a service to stop.
+#[cfg(unix)]
+fn stop_service() -> Result<()> {
+    if service_active() {
+        systemctl(&["stop", SERVICE])?;
+    }
+    Ok(())
+}
+
+/// The store's own lock reports a running daemon on Windows when it blocks a rebuild.
+#[cfg(windows)]
+fn stop_service() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn start_service<R: BufRead>(
     home: &Path,
     bin: &Path,
@@ -678,10 +832,85 @@ async fn start_service<R: BufRead>(
     Err("the service did not come up; see: journalctl --user -u agent-brain".into())
 }
 
+/// Windows gets a launcher in the Startup folder; wscript starts it hidden at logon.
+#[cfg(windows)]
+fn launcher_path(home: &Path) -> PathBuf {
+    home.join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+        .join("agent-brain.vbs")
+}
+
+#[cfg(windows)]
+fn launcher_text(bin: &Path) -> String {
+    let bin = bin.display().to_string().replace('"', "\"\"");
+    format!(
+        "Set shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"\"\"{bin}\"\" serve\", 0, False\r\n"
+    )
+}
+
+#[cfg(windows)]
+async fn start_service<R: BufRead>(
+    home: &Path,
+    bin: &Path,
+    env_file: &Path,
+    ask: &mut Ask<R>,
+) -> Result<()> {
+    let url = health_url(env_file);
+    let launcher = launcher_path(home);
+    let text = launcher_text(bin);
+    match fs::read_to_string(&launcher) {
+        Ok(current) if current == text => {}
+        Ok(_) => {
+            println!("  {} runs another agent-brain.", launcher.display());
+            if !ask.confirm(&format!("Switch it to {}?", bin.display()), true)? {
+                println!("  left alone.");
+                return Ok(());
+            }
+            write_file(&launcher, &text, 0o644)?;
+        }
+        Err(_) => {
+            if !ask.confirm(
+                "Run agent-brain in the background whenever you log in?",
+                true,
+            )? {
+                println!("  start it yourself with:\n    {}", by_hand(bin, env_file));
+                return Ok(());
+            }
+            write_file(&launcher, &text, 0o644)?;
+        }
+    }
+    stop_daemons()?;
+    let started = Command::new("wscript")
+        .args(["//B", "//Nologo"])
+        .arg(&launcher)
+        .status()
+        .map_err(|error| format!("cannot run wscript to start the daemon: {error}"))?;
+    if !started.success() {
+        return Err("wscript refused to start the daemon".into());
+    }
+    for _ in 0..40 {
+        if healthy(&url).await {
+            println!("  running");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(
+        "the daemon did not come up; check ~/.config/agent-brain/env and run the by-hand command"
+            .into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn answers(text: &str) -> Ask<&[u8]> {
@@ -689,6 +918,27 @@ mod tests {
             input: text.as_bytes(),
             yes: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_program_that_is_running() {
+        let dir = TempDir::new("setup-replace");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let running = dir.path().join("running.exe");
+        fs::copy(system.join("PING.EXE"), &running).unwrap();
+        let mut child = Command::new(&running)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let next = dir.path().join("next.exe");
+        fs::write(&next, "next version").unwrap();
+        let replaced = replace_binary(&next, &running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        replaced.unwrap();
+        assert_eq!(fs::read_to_string(&running).unwrap(), "next version");
     }
 
     #[test]
@@ -721,12 +971,14 @@ mod tests {
         assert!(text.contains("AGENT_BRAIN_ROOT=/data/brain\n"));
         let key = env_file.with_file_name("llm-key");
         assert_eq!(fs::read_to_string(&key).unwrap(), "hunter2\n");
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&key).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_are_repointed_but_directories_are_left_alone() {
         let dir = TempDir::new("setup-links");
@@ -740,6 +992,45 @@ mod tests {
         assert!(real.is_dir());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn adapters_are_copied_over_but_files_are_left_alone() {
+        let dir = TempDir::new("setup-links");
+        let (link, target) = (dir.path().join("x/link"), dir.path().join("target"));
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("index.ts"), "one").unwrap();
+        install_link(&link, &target).unwrap();
+        assert_eq!(fs::read_to_string(link.join("index.ts")).unwrap(), "one");
+        fs::write(target.join("index.ts"), "two").unwrap();
+        install_link(&link, &target).unwrap();
+        assert_eq!(fs::read_to_string(link.join("index.ts")).unwrap(), "two");
+        let real = dir.path().join("real");
+        fs::write(&real, "x").unwrap();
+        assert!(install_link(&real, &target).is_err());
+        assert!(real.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_launcher_runs_this_binary_hidden() {
+        let home = Path::new(r"C:\Users\u");
+        let bin = Path::new(r"C:\Users\u\.cargo\bin\agent-brain.exe");
+        assert_eq!(
+            launcher_path(home),
+            home.join(
+                "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/agent-brain.vbs"
+            )
+        );
+        let text = launcher_text(bin);
+        assert!(
+            text.contains(
+                r#"shell.Run """C:\Users\u\.cargo\bin\agent-brain.exe"" serve", 0, False"#
+            ),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn an_existing_unit_only_changes_which_binary_it_runs() {
         let (home, bin) = (
