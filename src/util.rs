@@ -12,6 +12,11 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// The time `age` ago, in the format of [`now_iso`].
+pub fn iso_ago(age: chrono::Duration) -> String {
+    (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 /// Read a non-empty environment variable.
 pub fn env_text(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())

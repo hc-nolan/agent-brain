@@ -143,7 +143,11 @@ async fn process_request(
         None => false,
     };
     let session = if known {
-        requested_id.unwrap()
+        let id = requested_id.unwrap();
+        if request.project.is_none() {
+            brain.settle_project(&id)?;
+        }
+        id
     } else {
         brain.start_session(StartSession {
             id: requested_id,
@@ -179,6 +183,12 @@ async fn process_request(
                     response.rules = inject_rules(brain, &session, false)?;
                 }
                 let injected = brain.transcripts.injected_rules(&session)?;
+                // Log lines share words with almost any prompt and rarely its subject,
+                // so what is injected unasked is knowledge only. Without an embedder
+                // the log is all that a sentence can be searched in.
+                let mode = request
+                    .mode
+                    .or_else(|| brain.embedder.is_some().then_some(RecallMode::Graph));
                 let recall = if is_low_signal(&prompt) {
                     Recall::default()
                 } else {
@@ -191,7 +201,7 @@ async fn process_request(
                                 project: request.project.clone(),
                                 cwd: request.cwd.clone(),
                                 limit: request.limit.or(Some(6)),
-                                mode: request.mode,
+                                mode,
                             },
                             &injected,
                         )

@@ -8,7 +8,7 @@
 //!   agent-brain note "<title>" --session <id> --kind procedure --step a --step b [--caveat c]
 //!   agent-brain standing [list | add <id> | remove <id>] [--project p]
 //!   agent-brain retire <id> [--reason "why"] [--replacement <id>]
-//!   agent-brain reflect --session <id> [--max-chars 8000]
+//!   agent-brain reflect --session <id> [--max-chars 24000]
 //!   agent-brain search "deploy just"
 //!   agent-brain read <session> <from> <to>
 //!   agent-brain graph [--limit 200] [--focus knowledge|all] [--project p]

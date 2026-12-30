@@ -13,7 +13,7 @@ use crate::embed::{Embedder, Vector};
 use crate::hook::{self, HookRequest};
 use crate::llm::Llm;
 use crate::transcripts::{EventRow, SearchOptions, TranscriptError};
-use crate::util::MAX_SEQ;
+use crate::util::{MAX_SEQ, iso_ago};
 use crate::workspace::default_root;
 use axum::Json;
 use axum::Router;
@@ -132,8 +132,10 @@ pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
         let mut ticker = tokio::time::interval(Duration::from_secs(3));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut embedding = Backfill::default();
+        let mut idle = IdleSweep::default();
         loop {
             ticker.tick().await;
+            idle.tick(&worker_state).await;
             worker_tick(&worker_state).await;
             embedding.tick(&worker_state).await;
         }
@@ -220,6 +222,40 @@ pub(crate) async fn brain_for(state: &AppState) -> Result<Arc<AsyncMutex<Brain>>
         })
         .await
         .map(Arc::clone)
+}
+
+/// How long a session is quiet before it is reflected on without having ended.
+const IDLE_MINUTES: i64 = 30;
+/// How far back a quiet session is still picked up, as after an upgrade.
+const IDLE_LOOKBACK_DAYS: i64 = 14;
+
+/// Queues sessions whose end never arrived: closing a terminal window kills the
+/// agent before its end hook runs.
+#[derive(Default)]
+struct IdleSweep {
+    next_at: Option<Instant>,
+}
+
+impl IdleSweep {
+    async fn tick(&mut self, state: &AppState) {
+        if state.llm.is_none() || self.next_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.next_at = Some(Instant::now() + Duration::from_secs(60));
+        let Ok(handle) = brain_for(state).await else {
+            return;
+        };
+        let queued = handle.lock().await.enqueue_idle(
+            &iso_ago(chrono::Duration::minutes(IDLE_MINUTES)),
+            &iso_ago(chrono::Duration::days(IDLE_LOOKBACK_DAYS)),
+            8,
+        );
+        match queued {
+            Ok(0) => {}
+            Ok(queued) => eprintln!("agent-brain worker: queued {queued} idle session(s)"),
+            Err(error) => eprintln!("agent-brain worker: idle sweep failed: {error}"),
+        }
+    }
 }
 
 /// Gives vectors to knowledge written without them, a batch per tick. After a

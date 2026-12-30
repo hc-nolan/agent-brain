@@ -126,6 +126,8 @@ A working directory resolves to its repository or manifest directory. Git
 worktrees (including deleted `<repo>.wt/<name>` ones) and submodules count as
 the checkout they belong to. Temp directories, home, and unmarked directories
 under home or removable media are `general`; an explicit path is taken as given.
+A `general` session moves, with what it taught, once the directory it started in
+becomes a repository or gets a manifest.
 
 ```sh
 agent-brain projects
@@ -171,13 +173,21 @@ running daemon's `POST /v1/hook`):
   project's standing rules as a `[PROJECT RULES]` block. Recall does not repeat
   them in that session.
 - `prompt` recalls project-first memory and returns a `[MEMORY]` block, then
-  records the user's prompt verbatim.
+  records the user's prompt verbatim. With an embedder configured the block holds
+  facts, procedures and doctrines only; `recall` and `search` also cover the
+  transcript log.
 - `events` appends assistant/tool transcript events. Pi child processes spawned by
   `pi-subagents` tag their events `side = "subagent"` and never queue reflection.
 - `stop` captures the turn end without queuing reflection; `end` closes the
   session and queues one when new `user`/`assistant`/`tool` events arrived since
   the last reflection. Use `encode` to request a mid-session reflection
   explicitly. The daemon worker drains the queue when an LLM is configured.
+- A session whose end never arrives, such as one in a closed terminal window, is
+  queued by the daemon after 30 minutes without events, looking back 14 days. It
+  is reflected on again if it goes on.
+- Reflection also sees the project's related knowledge from earlier sessions, and
+  may retire up to 8 entries that the session showed to be outdated. It never
+  retires a standing rule.
 - Hooks never wait for an LLM. If no daemon is reachable, the hook opens the
   local store directly; if that store is busy it retries and falls back to a
   durable `hook-spool.jsonl` file that the next local hook or daemon tick drains.

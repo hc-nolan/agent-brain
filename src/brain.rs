@@ -19,9 +19,9 @@ use crate::json::{
 };
 use crate::llm::{Llm, LlmError};
 use crate::schema::{
-    END_SESSION, ENSURE_SESSION, KNOWLEDGE_LABELS, LINK_DERIVED, MOVE_PROJECT, RECALL_BY_ENTITY,
-    WRITE_DOCTRINES, WRITE_EPISODE, WRITE_FACTS, WRITE_PROCEDURES, all_knowledge, backfill_owners,
-    link_owner, project_knowledge,
+    END_SESSION, ENSURE_SESSION, KNOWLEDGE_LABELS, LINK_DERIVED, MOVE_PROJECT, MOVE_SESSION,
+    RECALL_BY_ENTITY, WRITE_DOCTRINES, WRITE_EPISODE, WRITE_FACTS, WRITE_PROCEDURES, all_knowledge,
+    backfill_owners, link_owner, project_knowledge,
 };
 use crate::store::{Stats, Store, StoreError};
 use crate::text::{
@@ -30,7 +30,7 @@ use crate::text::{
 };
 use crate::transcripts::{EventRow, SearchOptions, SessionRow, TranscriptError, Transcripts};
 use crate::util::{MAX_SEQ, now_iso};
-use crate::workspace::{Project, deleted_worktree, resolve_project};
+use crate::workspace::{DEFAULT_PROJECT, Project, deleted_worktree, resolve_project};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -157,6 +157,7 @@ pub struct ReflectionSeed {
     at: String,
     project: Project,
     prompt: String,
+    related: HashMap<String, String>,
     through_seq: Option<i64>,
     llm: Arc<dyn Llm>,
     embedder: Option<Arc<dyn Embedder>>,
@@ -165,6 +166,8 @@ pub struct ReflectionSeed {
 pub struct ReflectionMaterial {
     session_id: String,
     at: String,
+    /// The keys the model was shown for earlier sessions' knowledge, and their ids.
+    related: HashMap<String, String>,
     through_seq: Option<i64>,
     extraction: Extraction,
 }
@@ -718,6 +721,50 @@ impl Brain {
             store: self.store.stats()?,
             events: self.transcripts.count()?,
         })
+    }
+
+    /// Queue reflection for sessions that went quiet without ending. `since` bounds
+    /// how far back to look. Returns how many were queued.
+    pub fn enqueue_idle(&mut self, idle_before: &str, since: &str, limit: usize) -> Result<usize> {
+        let mut queued = 0;
+        for session in self.transcripts.idle_sessions(idle_before, since, limit)? {
+            queued += usize::from(self.enqueue_encode(&session)?);
+        }
+        Ok(queued)
+    }
+
+    /// A session that began in a directory before it was a project (no repository
+    /// or manifest yet) is `general`. Once the directory is one, the session and
+    /// what it taught move there. Only where the session began counts: an agent
+    /// that visits a repository is not a session of it.
+    pub(crate) fn settle_project(&mut self, session_id: &str) -> Result<()> {
+        let Some(row) = self.transcripts.session(session_id)? else {
+            return Ok(());
+        };
+        if row.project.as_deref() != Some(DEFAULT_PROJECT) || row.cwd.is_none() {
+            return Ok(());
+        }
+        let project = resolve_project(None, row.cwd.as_deref());
+        if project.id == DEFAULT_PROJECT {
+            return Ok(());
+        }
+        self.store.write(
+            MOVE_SESSION,
+            &json!({
+                "id": session_id,
+                "old": DEFAULT_PROJECT,
+                "project": project.id,
+                "projectName": project.name,
+                "root": project.root,
+            }),
+        )?;
+        self.transcripts.open_session(&SessionRow {
+            id: session_id.to_string(),
+            project: Some(project.id),
+            project_name: Some(project.name),
+            ..Default::default()
+        })?;
+        Ok(())
     }
 
     /// Queue automatic reflection when the session has primary events newer than

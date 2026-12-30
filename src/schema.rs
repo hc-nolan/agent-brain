@@ -424,6 +424,26 @@ pub const MOVE_PROJECT: &[&str] = &[
     "MATCH (p:Project {id: $old}) DETACH DELETE p",
 ];
 
+/// Move one session, and what was learned in it, to another project. Knowledge
+/// that names a project other than `$old` stays there.
+pub const MOVE_SESSION: &[&str] = &[
+    "MERGE (p:Project {id: $project})
+       ON CREATE SET p.name = $projectName, p.root = $root",
+    "MATCH (:Session {id: $id})-[r:IN_PROJECT]->(:Project {id: $old})
+     DELETE r",
+    "MATCH (s:Session {id: $id})
+     MATCH (p:Project {id: $project})
+     SET s.project = $project, s.projectName = $projectName
+     MERGE (s)-[:IN_PROJECT]->(p)",
+    "MATCH (n)-[:IN_SESSION]->(:Session {id: $id})
+     MATCH (n)-[:IN_PROJECT]->(:Project {id: $old})
+     MATCH (p:Project {id: $project})
+     MERGE (n)-[:IN_PROJECT]->(p)",
+    "MATCH (n)-[:IN_SESSION]->(:Session {id: $id})
+     MATCH (n)-[r:IN_PROJECT]->(:Project {id: $old})
+     DELETE r",
+];
+
 /// Entity-anchored lookup: what do I already know about these things?
 pub const RECALL_BY_ENTITY: &str = "
 MATCH (e:Entity)<-[:ABOUT|MENTIONS]-(n)

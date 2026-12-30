@@ -437,7 +437,7 @@ fn tools_value() -> Value {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
-                    "maxChars": { "type": "number", "description": "Transcript digest budget, default 8000." }
+                    "maxChars": { "type": "number", "description": "Transcript digest budget, default 24000." }
                 }
             }
         },
