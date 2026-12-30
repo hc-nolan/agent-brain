@@ -19,10 +19,19 @@ bitemporal belief graph in [Relate](https://github.com/relatedb/relate).
 
 ## Install
 
-Linux only (x86_64 and aarch64). The Claude Code hooks also need Node.js.
+Linux (x86_64 and aarch64) and Windows (x86_64). The Claude Code hooks also need
+Node.js.
+
+On Linux:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/hc-nolan/agent-brain/releases/latest/download/agent-brain-installer.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/hc-nolan/agent-brain/releases/latest/download/agent-brain-installer.ps1 | iex
 ```
 
 This puts prebuilt `agent-brain` and `agent-brain-mcp` in `~/.cargo/bin` (Rust is
@@ -33,8 +42,9 @@ agent-brain setup
 ```
 
 `setup` asks which models to use, installs the hooks for the harnesses it finds
-and starts the background service. Run it again after an update or after
-installing another harness; it keeps your settings.
+and starts agent-brain in the background (a systemd user service on Linux, a
+Startup entry on Windows). Run it again after an update or after installing
+another harness; it keeps your settings.
 
 To build from source instead, with Rust 1.99 or later:
 
