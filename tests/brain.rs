@@ -1,7 +1,7 @@
 mod common;
 use agent_brain::brain::{
-    Brain, BrainOptions, EndSession, NoteInput, RecallInput, ReflectInput, StartSession,
-    WriteEpisodeInput,
+    Brain, BrainOptions, EndSession, NoteInput, RecallInput, RecallMode, ReflectInput,
+    StartSession, WriteEpisodeInput,
 };
 use agent_brain::embed::{EmbedError, Embedder, hashing_embedder};
 use agent_brain::llm::{Llm, fake_llm};
@@ -118,6 +118,19 @@ async fn a_note_is_recalled_by_the_entity_it_is_about_with_a_citation() {
     );
     assert!(recall.block.starts_with("[MEMORY]"));
     assert!(recall.approx_tokens < 600, "a recall block stays small");
+
+    let unlinked = brain
+        .recall(RecallInput {
+            entities: vec!["unit/cw/7th-armoured".into()],
+            mode: Some(RecallMode::Vector),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        unlinked.pointers.is_empty(),
+        "vector mode follows no entity links"
+    );
 }
 
 #[tokio::test]

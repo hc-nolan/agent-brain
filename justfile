@@ -12,3 +12,8 @@ check:
 # Update agent-brain on the hosts in ~/.config/agent-brain/deploy-hosts. `just deploy --check` only looks.
 deploy *args:
     scripts/deploy.sh {{args}}
+
+# Benchmark recall against transcript search (see bench/README.md). Costs model calls.
+bench *args:
+    cargo build --release -q
+    uv run --no-project python bench/recall.py {{args}}

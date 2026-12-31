@@ -208,6 +208,8 @@ pub enum RecallMode {
     Both,
     Transcript,
     Graph,
+    /// Graph without entity links: what the benchmark compares `Graph` against.
+    Vector,
 }
 
 impl std::str::FromStr for RecallMode {
@@ -218,8 +220,9 @@ impl std::str::FromStr for RecallMode {
             "both" => Ok(Self::Both),
             "transcript" => Ok(Self::Transcript),
             "graph" => Ok(Self::Graph),
+            "vector" => Ok(Self::Vector),
             other => Err(format!(
-                "unknown recall mode {other} (use both, transcript or graph)"
+                "unknown recall mode {other} (use both, transcript, graph or vector)"
             )),
         }
     }
@@ -899,6 +902,7 @@ mod tests {
             serde_json::from_value::<RecallMode>(json!("")).unwrap(),
             RecallMode::Both
         );
+        assert_eq!("vector".parse::<RecallMode>().unwrap(), RecallMode::Vector);
         assert!(serde_json::from_value::<RecallMode>(json!("bogus")).is_err());
     }
 

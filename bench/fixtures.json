@@ -1,0 +1,98 @@
+{
+  "sessions": [
+    {
+      "id": "tide-01",
+      "project": "tidepool",
+      "events": [
+        ["user", "Set up the local dev stack for tidepool and get the API running."],
+        ["tool", "$ make run\nmake: *** No rule to make target 'run'.  Stop."],
+        ["assistant", "There is no run target. The Procfile starts the API with `just api`, which listens on port 8710."],
+        ["tool", "$ just api\nlistening on 0.0.0.0:8710"],
+        ["user", "Good. What about the database?"],
+        ["assistant", "tidepool uses Postgres 16 from compose.yaml. It must be up before `just api`, or startup fails with 'connection refused'. Start it with `just db`."],
+        ["tool", "$ just db\ncontainer tidepool-db started, port 5439"],
+        ["user", "Note that releases are tagged from the release branch, never from main."],
+        ["assistant", "Understood: release tags are cut from the release branch only."]
+      ]
+    },
+    {
+      "id": "tide-02",
+      "project": "tidepool",
+      "events": [
+        ["user", "The export test is flaky, please find out why."],
+        ["tool", "$ just test\ntests/export.rs::writes_all_rows FAILED: expected 500 rows, got 497"],
+        ["assistant", "The export reads while the seeding task is still inserting. It only fails when tests run in parallel."],
+        ["tool", "$ cargo test --test export -- --test-threads=1\ntest result: ok. 12 passed"],
+        ["assistant", "Fixed by making the test wait for the seed task to finish. Export batches rows in groups of 250."],
+        ["user", "commit and push"],
+        ["assistant", "Committed and pushed."]
+      ]
+    },
+    {
+      "id": "lant-01",
+      "project": "lantern",
+      "events": [
+        ["user", "Get lantern running locally."],
+        ["assistant", "lantern is a separate static-site generator. `just serve` previews it on port 4601."],
+        ["tool", "$ just serve\nserving ./public on 0.0.0.0:4601"],
+        ["user", "Where do deploys go?"],
+        ["assistant", "Deploys go to the host named beacon, with rsync into /srv/lantern. Tags for lantern are cut from main."]
+      ]
+    },
+    {
+      "id": "tide-03",
+      "project": "tidepool",
+      "events": [
+        ["user", "Port 8710 clashes with another service on the box. Move the tidepool API somewhere else."],
+        ["tool", "$ rg -n 8710\njustfile:4:  PORT=8710 cargo run\nREADME.md:12: http://localhost:8710"],
+        ["assistant", "Changed the API port from 8710 to 8733 in the justfile and README. `just api` now listens on 8733. The database port is unchanged."],
+        ["tool", "$ just api\nlistening on 0.0.0.0:8733"]
+      ]
+    },
+    {
+      "id": "tide-04",
+      "project": "tidepool",
+      "events": [
+        ["user", "We are dropping the release branch. From now on tag releases directly on main."],
+        ["assistant", "Done: deleted the release branch and updated CONTRIBUTING.md. Release tags are now cut from main."],
+        ["user", "Also the export memory use is too high."],
+        ["assistant", "Lowered the export batch size from 250 rows to 100. Peak memory fell from 900 MB to 380 MB."],
+        ["tool", "$ just test\ntest result: ok. 41 passed"],
+        ["user", "Before any pull request, run the schema check as well as the tests."],
+        ["assistant", "Will do: before a pull request run `just test` and `just schema-check`."]
+      ]
+    },
+    {
+      "id": "tide-05",
+      "project": "tidepool",
+      "events": [
+        ["user", "Why did the nightly import fail?"],
+        ["tool", "$ journalctl -u tidepool-import -n 3\nimport: error: file exceeds 64 MB limit (got 71 MB)"],
+        ["assistant", "The importer rejects files over 64 MB. The limit is MAX_IMPORT_BYTES in src/import.rs. I split last night's file and re-ran it."],
+        ["user", "yes go ahead and close it"],
+        ["assistant", "Closed."]
+      ]
+    }
+  ],
+  "questions": [
+    {"category": "lookup", "project": "tidepool", "question": "Which command starts the database?", "expect": ["just db"], "relevant": ["just db", "postgres", "database", "tidepool-db"]},
+    {"category": "lookup", "project": "tidepool", "question": "What is the importer's maximum file size?", "expect": ["64\\s*MB|64 ?MiB"], "relevant": ["import", "64 ?MB"]},
+    {"category": "lookup", "project": "tidepool", "question": "Why did the export test fail intermittently?", "expect": ["seed|insert"], "relevant": ["export", "seed", "parallel"]},
+    {"category": "lookup", "project": "tidepool", "question": "What must be run before opening a pull request?", "expect": ["schema[- ]check"], "relevant": ["pull request", "schema", "just test"]},
+    {"category": "lookup", "project": "lantern", "question": "Which host do lantern deploys go to?", "expect": ["beacon"], "relevant": ["deploy", "beacon", "rsync"]},
+
+    {"category": "changed", "project": "tidepool", "question": "Which port does the tidepool API listen on?", "expect": ["8733"], "stale": ["8710"], "relevant": ["port", "8733", "8710", "just api"]},
+    {"category": "changed", "project": "tidepool", "question": "Which branch are release tags cut from?", "expect": ["\\bmain\\b"], "stale": ["(from|on) (the )?`?release`? branch"], "relevant": ["release", "tag"]},
+    {"category": "changed", "project": "tidepool", "question": "How many rows does the export put in one batch?", "expect": ["\\b100\\b"], "stale": ["\\b250\\b"], "relevant": ["export", "batch"]},
+
+    {"category": "kept", "project": "tidepool", "question": "Which port is the tidepool database on?", "expect": ["5439"], "relevant": ["database", "5439", "postgres", "tidepool-db", "port"]},
+    {"category": "kept", "project": "tidepool", "question": "What happens if the API is started before the database?", "expect": ["refused|fail"], "relevant": ["database", "postgres", "connection refused", "just db"]},
+    {"category": "kept", "project": "lantern", "question": "Which branch are lantern tags cut from?", "expect": ["\\bmain\\b"], "relevant": ["tag", "lantern"]},
+    {"category": "kept", "project": "lantern", "question": "Which port does the lantern preview use?", "expect": ["4601"], "relevant": ["lantern", "4601", "just serve"]},
+
+    {"category": "noise", "project": "tidepool", "question": "yes go ahead"},
+    {"category": "noise", "project": "tidepool", "question": "commit and push"},
+    {"category": "noise", "project": "tidepool", "question": "thanks, that looks good to me"},
+    {"category": "noise", "project": "lantern", "question": "what is a good recipe for banana bread?"}
+  ]
+}
