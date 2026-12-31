@@ -42,7 +42,8 @@ impl Brain {
         let limit = input.limit.unwrap_or(6);
         let mode = input.mode.unwrap_or_default();
         let use_graph = mode != RecallMode::Transcript;
-        let use_transcript = mode != RecallMode::Graph;
+        let use_entities = use_graph && mode != RecallMode::Vector;
+        let use_transcript = matches!(mode, RecallMode::Both | RecallMode::Transcript);
         let mut ranked = Ranked::default();
         let project_filter: Option<String> = if input.project.is_some() || input.cwd.is_some() {
             Some(
@@ -79,7 +80,7 @@ impl Brain {
         //    matches, filling spare room and lifting what another arm also found.
         let named = self.entity_keys(&input.entities);
         let mut mentioned = Vec::new();
-        if use_graph
+        if use_entities
             && query_ok
             && let Some(query) = &input.query
         {
@@ -87,7 +88,7 @@ impl Brain {
             mentioned.retain(|key| !named.contains(key));
         }
         for (entity_keys, first_rank) in [(named, 0), (mentioned, limit)] {
-            if !use_graph || entity_keys.is_empty() {
+            if !use_entities || entity_keys.is_empty() {
                 continue;
             }
             let own = (project_filter.as_deref(), None, first_rank);

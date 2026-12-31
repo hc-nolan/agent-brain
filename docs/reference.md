@@ -239,6 +239,7 @@ MCP client config:
 
 ```bash
 just check   # formatting, clippy and all tests; CI runs the same
+just bench   # recall against transcript search, see ../bench/README.md
 ```
 
 ### Layout

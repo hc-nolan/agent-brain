@@ -10,7 +10,7 @@ rust-version = "1.99"
 keywords = ["agent", "memory", "claude-code", "mcp", "llm"]
 categories = ["development-tools", "command-line-utilities"]
 # Repo upkeep that building and installing do not need.
-exclude = ["/.github", "/dist-workspace.toml", "/scripts", "/justfile", "/.gitignore"]
+exclude = ["/.github", "/bench", "/dist-workspace.toml", "/scripts", "/justfile", "/.gitignore"]
 
 [dependencies]
 async-trait = "0.1"
