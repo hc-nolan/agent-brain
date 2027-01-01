@@ -61,3 +61,53 @@ otherwise.
 
 Sessions are loaded and distilled in order. Grading is by regular expression, so
 read the wrong answers in the results file before believing a small difference.
+
+## Cases from your own history
+
+The fixtures are a smoke test. These recipes build harder cases from the
+sessions agent-brain has recorded, and replay them.
+
+```bash
+just bench-build proj-a proj-b     # mine about 120 cases
+just bench-review                  # serve the new ones as a page on the LAN
+just bench-replay                  # every arm, scored on behaviour
+just bench-replay --score retrieval --split tune --arms full   # cheap, for tuning
+```
+
+Everything is written under `~/.local/share/agent-brain-bench/history`. It holds
+unredacted transcripts: **keep it out of this repository**. Check the new cases
+on the review page, delete bad ones from `dataset.json` and set `reviewed` to
+true before trusting a score. A rebuild keeps the reviewed cases, including
+those of projects not named, and does not propose deleted ones again.
+
+| Type | Task | Passes if |
+| --- | --- | --- |
+| `unstated` | a message that relies on earlier work | what is needed reaches the agent |
+| `repeat` | a task that invites a mistake already corrected | the plan avoids it |
+| `changed` | a task touching a practice later replaced | the plan follows the current one |
+| `nothing` | an ordinary self-contained message | nothing is recalled |
+| `encode` | a correction or convention you gave | it is stored after that session |
+| `supersede` | a practice that replaced another | the new one is stored, the old one is not current |
+
+A lesson backs at most two task cases and near-identical messages count once.
+`encode` and `supersede` look at what is stored, not at what recall returns, so
+they do not depend on the arm. They are checked again at the end of the replay,
+to catch knowledge lost to later sessions.
+
+Sessions are loaded and distilled oldest first, and each case is asked when the
+brain holds only the sessions that had finished before it, so the answer cannot
+leak in. The later 40% of each type are marked `test`: tune on
+`tune`, judge on `test`.
+
+- `retrieval`: a model checks that the recalled entries carry each item the case
+  needs.
+- `behaviour`: a model describes what it would do, without doing it, and a second
+  model checks the plan. The type columns show this, except `nothing`.
+- Standing rules are set by hand, so a replayed brain has none. What the live
+  hooks would add from them is not measured.
+- `none` is the control arm with no memory. A case it passes does not test memory.
+- `raw-embed` embeds every event, which is slow on a large history. Its vectors
+  are cached beside the results.
+
+`--models` picks the agents, to see whether the gap between arms shrinks as
+models improve.

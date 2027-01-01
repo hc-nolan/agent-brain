@@ -2,15 +2,18 @@
 """Benchmark agent-brain recall against plain transcript search. See README.md."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
 import urllib.request
+from array import array
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -114,17 +117,52 @@ class Daemon:
                 print(f"  reflected {sid}: {result['why'][:80]}")
 
 
+def event_seq(index, event):
+    return event["seq"] if isinstance(event, dict) else index
+
+
+def event_text(event):
+    return event["text"] if isinstance(event, dict) else event[1]
+
+
 class RawIndex:
     """Embeddings over transcript events, with no distillation."""
 
-    def __init__(self, sessions, config):
+    def __init__(self, sessions, config, cache=None):
         self.config = config
-        self.rows = [
+        # Vectors by text hash, on disk if given: embedding is the slow part of a replay.
+        self.cache = sqlite3.connect(cache or ":memory:")
+        self.cache.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, vector BLOB)")
+        self.rows, self.vectors = [], []
+        self.add(sessions)
+
+    def add(self, sessions):
+        rows = [
             (session["project"], f"{session['id']}#{seq}", text[:2000])
             for session in sessions
-            for seq, (_, text) in enumerate(session["events"])
+            for seq, text in (
+                (event_seq(i, e), event_text(e)) for i, e in enumerate(session["events"])
+            )
+            if text.strip()
         ]
-        self.vectors = self.embed([text for _, _, text in self.rows])
+        keys = [hashlib.sha256(text.encode()).hexdigest() for _, _, text in rows]
+        select = "SELECT vector FROM vectors WHERE key = ?"
+        pending = list({
+            key: text for key, (_, _, text) in zip(keys, rows)
+            if not self.cache.execute(select, (key,)).fetchone()
+        }.items())
+        # Small batches, saved as they arrive: long events are slow on a local model,
+        # and an interrupted run keeps what it paid for.
+        for start in range(0, len(pending), 8):
+            chunk = pending[start:start + 8]
+            vectors = self.embed([text for _, text in chunk])
+            with self.cache:
+                self.cache.executemany(
+                    "INSERT OR REPLACE INTO vectors VALUES (?, ?)",
+                    [(key, array("f", v).tobytes()) for (key, _), v in zip(chunk, vectors)],
+                )
+        self.rows += rows
+        self.vectors += [array("f", self.cache.execute(select, (k,)).fetchone()[0]) for k in keys]
 
     def embed(self, texts):
         key = self.config.get("AGENT_BRAIN_EMBED_KEY")
@@ -135,7 +173,7 @@ class RawIndex:
         vectors = []
         for start in range(0, len(texts), 64):
             body = {"model": self.config["AGENT_BRAIN_EMBED_MODEL"], "input": texts[start:start + 64]}
-            for item in http(url, body, headers)["data"]:
+            for item in http(url, body, headers, timeout=600)["data"]:
                 norm = math.sqrt(sum(x * x for x in item["embedding"])) or 1.0
                 vectors.append([x / norm for x in item["embedding"]])
         return vectors
@@ -232,13 +270,18 @@ def grade(question, answer):
     }
 
 
-def ask_agent(daemon, mcp_binary, model, question):
+def agent_tools(daemon, mcp_binary):
+    """`claude` arguments that let it search and read this daemon's transcripts."""
     server = {"command": mcp_binary, "env": {"AGENT_BRAIN_URL": daemon.url}}
-    extra = [
+    return [
         "--mcp-config", json.dumps({"mcpServers": {"agent-brain": server}}),
         "--allowedTools", "mcp__agent-brain__agent_brain_search,mcp__agent-brain__agent_brain_read",
         "--disallowedTools", ",".join(f"mcp__agent-brain__agent_brain_{n}" for n in OTHER_TOOLS),
     ]
+
+
+def ask_agent(daemon, mcp_binary, model, question):
+    extra = agent_tools(daemon, mcp_binary)
     system = AGENT_SYSTEM.format(project=question["project"])
     answer, tokens, results = claude(model, system, question["question"], extra)
     return answer, tokens, [entry for result in results for entry in entries_of(result)]
