@@ -17,3 +17,12 @@ deploy *args:
 bench *args:
     cargo build --release -q
     uv run --no-project python bench/recall.py {{args}}
+
+# Build recall cases from your recorded sessions, e.g. `just bench-build proj-a proj-b`. Costs model calls.
+bench-build *args:
+    uv run --no-project python bench/history.py {{args}}
+
+# Replay those cases in time order against each recall arm. Costs model calls.
+bench-replay *args:
+    cargo build --release -q
+    uv run --no-project python bench/replay.py {{args}}
