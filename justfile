@@ -26,3 +26,7 @@ bench-build *args:
 bench-replay *args:
     cargo build --release -q
     uv run --no-project python bench/replay.py {{args}}
+
+# Serve the unreviewed cases as a page, on all interfaces: it shows transcript excerpts.
+bench-review *args:
+    uv run --no-project python bench/review.py {{args}}

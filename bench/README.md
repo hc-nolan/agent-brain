@@ -68,15 +68,17 @@ The fixtures are a smoke test. These recipes build harder cases from the
 sessions agent-brain has recorded, and replay them.
 
 ```bash
-just bench-build proj-a proj-b     # mine about 40 cases, then read review.md
+just bench-build proj-a proj-b     # mine about 120 cases
+just bench-review                  # serve the new ones as a page on the LAN
 just bench-replay                  # every arm, scored on behaviour
 just bench-replay --score retrieval --split tune --arms full   # cheap, for tuning
 ```
 
 Everything is written under `~/.local/share/agent-brain-bench/history`. It holds
-unredacted transcripts: **keep it out of this repository**. Spot-check
-`review.md`, delete bad cases from `dataset.json` and set `reviewed` to true
-before trusting a score.
+unredacted transcripts: **keep it out of this repository**. Check the new cases
+on the review page, delete bad ones from `dataset.json` and set `reviewed` to
+true before trusting a score. A rebuild keeps the reviewed cases, including
+those of projects not named, and does not propose deleted ones again.
 
 | Type | Task | Passes if |
 | --- | --- | --- |
@@ -84,10 +86,17 @@ before trusting a score.
 | `repeat` | a task that invites a mistake already corrected | the plan avoids it |
 | `changed` | a task touching a practice later replaced | the plan follows the current one |
 | `nothing` | an ordinary self-contained message | nothing is recalled |
+| `encode` | a correction or convention you gave | it is stored after that session |
+| `supersede` | a practice that replaced another | the new one is stored, the old one is not current |
+
+A lesson backs at most two task cases and near-identical messages count once.
+`encode` and `supersede` look at what is stored, not at what recall returns, so
+they do not depend on the arm. They are checked again at the end of the replay,
+to catch knowledge lost to later sessions.
 
 Sessions are loaded and distilled oldest first, and each case is asked when the
 brain holds only the sessions that had finished before it, so the answer cannot
-leak in. A rebuild will not replace a reviewed dataset without `--force`. The later 40% of each project's cases are marked `test`: tune on
+leak in. The later 40% of each type are marked `test`: tune on
 `tune`, judge on `test`.
 
 - `retrieval`: a model checks that the recalled entries carry each item the case
