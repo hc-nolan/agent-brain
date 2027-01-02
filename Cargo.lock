@@ -38,6 +38,7 @@ dependencies = [
  "snow",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]

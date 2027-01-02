@@ -6,8 +6,8 @@
 //! `hosts.json`; a host gets on that list by presenting a single-use invite
 //! code, which also tells it which key the brain must hold.
 
-// Until the channel that uses the rest of this is added.
-#![allow(dead_code)]
+pub mod client;
+pub mod server;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
