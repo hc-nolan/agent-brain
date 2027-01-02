@@ -212,6 +212,13 @@ the local store.
 
 ## HTTP API
 
+The API asks for no credentials, so it keeps web pages out: a request arriving
+over loopback must be addressed to `localhost` or a loopback address, and a
+request with an `Origin` other than the daemon's own is refused (`403`). A
+reverse proxy on the same machine has to send a local `Host`. Anything else
+that can reach the port can still read and write the brain, so keep it on
+loopback.
+
 `GET /health`, `GET /v1/projects`, `GET /v1/graph`, `GET /v1/stats`,
 `GET /v1/sessions`, `GET /v1/read`, `GET /v1/node`, and the POST actions
 `hook`, `session`, `events`, `episode`, `recall`, `note`, `reflect`, `end`,
