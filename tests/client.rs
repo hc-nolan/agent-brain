@@ -260,3 +260,19 @@ async fn projects_link_through_the_daemon() {
     assert!(client.project_links().await.unwrap().is_empty());
     server.abort();
 }
+
+#[test]
+fn only_loopback_may_be_spoken_to_in_the_clear() {
+    use agent_brain::client::is_plaintext_off_machine as off_machine;
+    for url in [
+        "http://127.0.0.1:4319",
+        "http://localhost:4319",
+        "http://[::1]:4319",
+        "http://0.0.0.0:4319",
+        "https://brain.example",
+    ] {
+        assert!(!off_machine(url), "{url}");
+    }
+    assert!(off_machine("http://192.168.1.10:4319"));
+    assert!(off_machine("http://brain.lan:4319"));
+}

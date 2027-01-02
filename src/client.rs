@@ -503,10 +503,28 @@ impl Api {
     }
 }
 
+/// Whether using the plain API at `url` would put it on the network. The daemon
+/// refuses such a request, but only after it has arrived.
+pub fn is_plaintext_off_machine(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    url.scheme() == "http"
+        && host != "localhost"
+        && !address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
 /// If a daemon is up, talk to it; otherwise open the store ourselves.
 pub async fn find_daemon() -> Option<String> {
     let candidate = crate::util::env_text("AGENT_BRAIN_URL")
         .unwrap_or_else(|| "http://127.0.0.1:4319".to_string());
+    if is_plaintext_off_machine(&candidate) {
+        return None;
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(400))
         .build()

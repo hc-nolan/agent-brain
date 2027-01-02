@@ -113,7 +113,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state.clone());
     let secure = crate::secure::server::router(state.root.clone(), api.clone());
     api.merge(secure)
-        .layer(middleware::from_fn(guard_browsers))
+        .layer(middleware::from_fn(guard))
         .layer(middleware::from_fn_with_state(state, log_requests))
 }
 
@@ -430,26 +430,34 @@ async fn worker_tick(state: &AppState) {
     }
 }
 
-/// Keeps web pages out of the API, which asks for no credentials. A page from
-/// another site gives itself away by its `Origin`, or, having pointed its own
-/// domain at this machine (DNS rebinding), by the `Host` it asks for.
-async fn guard_browsers(request: Request, next: Next) -> Response {
-    match browser_refusal(&request) {
+/// The plain API asks for no credentials, so it is for this machine only;
+/// other machines use the encrypted endpoint. It also keeps web pages out: a
+/// page from another site gives itself away by its `Origin`, or, having pointed
+/// its own domain at this machine (DNS rebinding), by the `Host` it asks for.
+async fn guard(request: Request, next: Next) -> Response {
+    // Without a known peer, assume it is local and check what it asks for.
+    let local_peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    let path = request.uri().path();
+    let reason = browser_refusal(local_peer, &request).or_else(|| {
+        (!local_peer && !["/health", secure::PATH, secure::KEY_PATH].contains(&path))
+            .then_some("only this machine may use the plain API; join the brain from others")
+    });
+    match reason {
         Some(reason) => ApiError {
             status: StatusCode::FORBIDDEN,
             message: reason.into(),
         }
         .into_response(),
+        // Others learn that a brain is up, and nothing about it.
+        None if !local_peer && path == "/health" => Json(json!({ "ok": true })).into_response(),
         None => next.run(request).await,
     }
 }
 
-fn browser_refusal(request: &Request) -> Option<&'static str> {
-    // Without a known peer, assume the stricter case.
-    let local_peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+fn browser_refusal(local_peer: bool, request: &Request) -> Option<&'static str> {
     let text = |name| {
         request
             .headers()
