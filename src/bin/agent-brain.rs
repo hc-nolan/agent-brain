@@ -169,6 +169,11 @@ fn link_line(link: &ProjectLink) -> String {
 
 async fn open_api() -> Result<Api, ClientError> {
     if let Some(url) = agent_brain::util::env_text("AGENT_BRAIN_URL") {
+        if agent_brain::client::is_plaintext_off_machine(&url) {
+            return Err(ClientError::Http(format!(
+                "AGENT_BRAIN_URL={url} would send memory over the network unencrypted; join that brain and use this machine's daemon"
+            )));
+        }
         return Ok(Api::http(&url));
     }
     if let Some(url) = agent_brain::client::find_daemon().await {

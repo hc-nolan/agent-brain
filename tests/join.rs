@@ -4,16 +4,18 @@ use agent_brain::client::HttpClient;
 use agent_brain::secure;
 use agent_brain::secure::client::{Channel, ChannelError, join, joined};
 use agent_brain::server::{AppState, router};
-use axum::body::{Bytes, to_bytes};
-use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use common::TempDir;
 use serde_json::Value;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tower::ServiceExt;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -103,6 +105,39 @@ async fn a_joined_gateway_forwards_encrypted() {
         .unwrap();
     let stats: Value = HttpClient::new(&gateway).stats().await.unwrap();
     assert_eq!(stats, HttpClient::new(&url).stats().await.unwrap());
+}
+
+#[tokio::test]
+async fn other_machines_get_only_the_encrypted_endpoint() {
+    let home = TempDir::new("lan");
+    let app = router(AppState::new(home.path(), None, None));
+    let ask = async |method: &str, path: &str| {
+        let peer: SocketAddr = "192.168.1.50:50000".parse().unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "brain.lan:4319")
+            .extension(ConnectInfo(peer))
+            .body(Body::from(r#"{"session":"s1","text":"from outside"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    for (method, path) in [
+        ("GET", "/v1/stats"),
+        ("GET", "/v1/projects"),
+        ("POST", "/v1/note"),
+        ("GET", "/health/"),
+    ] {
+        assert_eq!(ask(method, path).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(
+        ask("GET", "/health").await,
+        (StatusCode::OK, r#"{"ok":true}"#.into())
+    );
+    assert_eq!(ask("GET", "/v1/secure/key").await.0, StatusCode::OK);
 }
 
 /// Stands between a host and its brain, keeping what is sent. While `forging`,
