@@ -13,6 +13,7 @@ pub mod hook;
 pub mod json;
 pub mod llm;
 pub mod schema;
+pub mod secure;
 pub mod server;
 pub mod setup;
 pub mod store;

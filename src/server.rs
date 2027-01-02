@@ -12,6 +12,7 @@ use crate::config::{ConfigError, embedder_from_env, llm_from_env};
 use crate::embed::{Embedder, Vector};
 use crate::hook::{self, HookRequest};
 use crate::llm::Llm;
+use crate::secure;
 use crate::transcripts::{EventRow, SearchOptions, TranscriptError};
 use crate::util::{MAX_SEQ, iso_ago};
 use crate::workspace::default_root;
@@ -69,12 +70,24 @@ impl AppState {
         self
     }
 
-    pub fn from_env() -> Result<Self, ConfigError> {
+    pub fn with_joined(mut self, joined: secure::client::Joined) -> Self {
+        if let Some(gateway) = self.gateway.take() {
+            let gateway = crate::gateway::Gateway::new(gateway.base()).with_joined(joined);
+            self.gateway = Some(Arc::new(gateway));
+        }
+        self
+    }
+
+    pub fn from_env() -> Result<Self, ServerError> {
         let embedder = embedder_from_env()?;
         let llm = llm_from_env()?;
         let mut state = Self::new(default_root(), embedder, llm);
         if let Ok(remote) = std::env::var("AGENT_BRAIN_REMOTE_URL") {
             state = state.with_remote(&remote);
+            // A host that has joined talks to its brain encrypted.
+            if let Some(joined) = secure::client::joined(state.root_path())? {
+                state = state.with_joined(joined);
+            }
         }
         Ok(state)
     }
@@ -85,7 +98,7 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/v1/projects", get(projects))
         .route("/v1/projects/merge", post(merge_projects))
@@ -97,9 +110,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::gateway::middleware,
         ))
-        .layer(middleware::from_fn(guard_browsers))
-        .layer(middleware::from_fn_with_state(state.clone(), log_requests))
-        .with_state(state)
+        .with_state(state.clone());
+    let secure = crate::secure::server::router(state.root.clone(), api.clone());
+    api.merge(secure)
+        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(state, log_requests))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +125,8 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Brain(#[from] BrainError),
+    #[error(transparent)]
+    Secure(#[from] secure::SecureError),
 }
 
 pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
@@ -405,26 +422,34 @@ async fn worker_tick(state: &AppState) {
     }
 }
 
-/// Keeps web pages out of the API, which asks for no credentials. A page from
-/// another site gives itself away by its `Origin`, or, having pointed its own
-/// domain at this machine (DNS rebinding), by the `Host` it asks for.
-async fn guard_browsers(request: Request, next: Next) -> Response {
-    match browser_refusal(&request) {
+/// The plain API asks for no credentials, so it is for this machine only;
+/// other machines use the encrypted endpoint. It also keeps web pages out: a
+/// page from another site gives itself away by its `Origin`, or, having pointed
+/// its own domain at this machine (DNS rebinding), by the `Host` it asks for.
+async fn guard(request: Request, next: Next) -> Response {
+    // Without a known peer, assume it is local and check what it asks for.
+    let local_peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    let path = request.uri().path();
+    let reason = browser_refusal(local_peer, &request).or_else(|| {
+        (!local_peer && !["/health", secure::PATH, secure::KEY_PATH].contains(&path))
+            .then_some("only this machine may use the plain API; join the brain from others")
+    });
+    match reason {
         Some(reason) => ApiError {
             status: StatusCode::FORBIDDEN,
             message: reason.into(),
         }
         .into_response(),
+        // Others learn that a brain is up, and nothing about it.
+        None if !local_peer && path == "/health" => Json(json!({ "ok": true })).into_response(),
         None => next.run(request).await,
     }
 }
 
-fn browser_refusal(request: &Request) -> Option<&'static str> {
-    // Without a known peer, assume the stricter case.
-    let local_peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+fn browser_refusal(local_peer: bool, request: &Request) -> Option<&'static str> {
     let text = |name| {
         request
             .headers()

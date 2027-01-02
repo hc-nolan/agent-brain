@@ -475,8 +475,34 @@ fn write_settings(env_file: &Path, settings: &Settings) -> Result<()> {
     write_file(env_file, &(lines.join("\n") + "\n"), 0o600)
 }
 
+/// Points this machine's daemon at another brain, keeping its other settings.
+/// A new file gets the hashing embedder, so that setup asks for no models.
+pub fn set_remote(url: &str) -> Result<PathBuf> {
+    let home = crate::util::home_dir().ok_or("cannot find the home directory")?;
+    let env_file = home.join(".config").join("agent-brain").join("env");
+    let text = match fs::read_to_string(&env_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "AGENT_BRAIN_EMBED=hash\n".to_string()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    write_file(&env_file, &with_remote(&text, url), 0o600)?;
+    Ok(env_file)
+}
+
+fn with_remote(text: &str, url: &str) -> String {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("AGENT_BRAIN_REMOTE_URL="))
+        .collect();
+    let remote = format!("AGENT_BRAIN_REMOTE_URL={url}");
+    lines.push(&remote);
+    lines.join("\n") + "\n"
+}
+
 /// Replaces a file whole, so a hook firing now sees the old or the new one.
-fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
+pub(crate) fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

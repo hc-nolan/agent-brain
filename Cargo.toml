@@ -15,15 +15,20 @@ exclude = ["/.github", "/bench", "/dist-workspace.toml", "/scripts", "/justfile"
 [dependencies]
 async-trait = "0.1"
 axum = "0.7"
+base64 = "0.22"
 chrono = "0.4"
+getrandom = "0.3"
 regex = "1"
 relate = "1.6.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "io-util", "io-std"] }
+tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 rpassword = "7"

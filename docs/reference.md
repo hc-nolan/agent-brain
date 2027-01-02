@@ -23,14 +23,66 @@ loads it through `EnvironmentFile=`.
 | `AGENT_BRAIN_LLM_HEADERS` | optional JSON object of extra request headers |
 | `AGENT_BRAIN_LOG_REQUESTS` | set to `1` to log HTTP requests to stderr |
 | `AGENT_BRAIN_URL` | when set, the CLI and MCP server act as clients of a running daemon; otherwise the CLI and MCP server auto-detect a daemon on `127.0.0.1:4319` and fall back to the local store |
-| `AGENT_BRAIN_REMOTE_URL` | gateway mode for `agent-brain serve`: forward requests to this remote daemon while its `/health` is reachable, otherwise serve locally and sync captured transcripts back when it returns |
+| `AGENT_BRAIN_REMOTE_URL` | gateway mode for `agent-brain serve`: forward requests to this remote daemon while its `/health` is reachable, otherwise serve locally and sync captured transcripts back when it returns; `agent-brain join` sets it, and a joined machine encrypts what it forwards |
 | `AGENT_BRAIN_SESSION` | MCP server default session |
 
 ## Multiple machines
 
-Keep the primary daemon on loopback (`127.0.0.1:4319`). On a secondary machine,
-forward the primary's loopback port over SSH and run the gateway on the normal
-local port:
+One machine's daemon holds the brain; the others join it and run their daemon as
+a gateway in front of it. Traffic between them is encrypted and authenticated
+over plain HTTP, so it needs no TLS and no tunnel.
+
+On the primary, set `AGENT_BRAIN_HOST=0.0.0.0` in `~/.config/agent-brain/env`,
+restart the daemon, and make a code:
+
+```bash
+agent-brain invite          # one host, once, within 10 minutes (--ttl <minutes>)
+```
+
+On the machine being added, run the command it prints, then set up the daemon:
+
+```bash
+agent-brain join http://192.168.1.10:4319 ab1...
+agent-brain setup           # or restart the daemon if it is already set up
+```
+
+A machine that already recorded sessions of its own sends them to the primary
+after joining. Hooks, CLI, MCP and the Herdr mod there keep pointing at
+`127.0.0.1:4319`.
+
+```bash
+agent-brain hosts                   # on the primary
+agent-brain hosts revoke <name>     # takes effect on the host's next request
+```
+
+While the primary cannot be reached, or has revoked the host, the gateway answers
+from its local fallback store (and the `/health` JSON reports `gateway: true`,
+the cached `remoteReachable` state and `pendingSync`). Once it takes requests
+again, the worker replays sessions, events, session ends and pending encode
+requests to it, then resumes forwarding. Graph changes made directly against the
+fallback store while offline remain local; the primary performs the LLM
+reflection after the transcripts are replayed.
+
+To reach the brain from a browser on another machine, join that machine and open
+its own `127.0.0.1:4319`.
+
+### How joining is protected
+
+Each side has a Noise keypair, and requests travel in `Noise_IK_25519_ChaChaPoly_BLAKE2s`
+sessions over `POST /v1/secure`. The invite code carries a fingerprint of the
+primary's key, so a host cannot be led to an impostor, and a single-use secret
+that admits it. The primary stores each host's public key only.
+
+Someone on the network can still see which machines talk, when and how much, and
+can block them. An invite code works for whoever uses it first: pass it over a
+channel you trust, and if `join` says it has been used, check `hosts`. The key
+files (`server-key.json` on the primary, `join.json` on a host, both in
+`AGENT_BRAIN_ROOT`) are owner-only; whoever copies `join.json` has that host's
+access until you revoke it.
+
+### SSH tunnel instead
+
+A host can reach a loopback-only primary through SSH, without joining:
 
 ```bash
 ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
@@ -38,22 +90,11 @@ ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:4320:127.0.0.1:4319 primary-host
 
 # ~/.config/agent-brain/env on the secondary
-AGENT_BRAIN_HOST=127.0.0.1
-AGENT_BRAIN_PORT=4319
 AGENT_BRAIN_EMBED=hash
 AGENT_BRAIN_REMOTE_URL=http://127.0.0.1:4320
 ```
 
 Write that file before running `agent-brain setup` there, and setup will use it.
-
-Hooks, CLI, MCP and the Herdr mod on the secondary keep pointing at
-`127.0.0.1:4319`. While the tunnel is down, the gateway answers from its local
-fallback store (and the `/health` JSON reports `gateway: true`, the cached
-`remoteReachable` state and `pendingSync`). Once the tunnel is back, the worker
-replays sessions, events, session ends and pending encode requests to the
-primary, then resumes forwarding. Graph changes made directly against the
-fallback store while offline remain local; the primary performs the LLM
-reflection after the transcripts are replayed.
 
 ### Updating every machine
 
@@ -212,12 +253,18 @@ the local store.
 
 ## HTTP API
 
-The API asks for no credentials, so it keeps web pages out: a request arriving
-over loopback must be addressed to `localhost` or a loopback address, and a
-request with an `Origin` other than the daemon's own is refused (`403`). A
-reverse proxy on the same machine has to send a local `Host`. Anything else
-that can reach the port can still read and write the brain, so keep it on
-loopback.
+The plain API asks for no credentials and is only for the machine the daemon runs
+on. Other addresses, including containers, get `403` for everything but
+`/health` (which tells them only `{"ok": true}`) and the encrypted endpoint, and
+have to [join](#multiple-machines). To let local programs in while listening on
+the network, bind `0.0.0.0` rather than one address and point them at
+`127.0.0.1`.
+
+Anyone with access to the machine, or a tunnel into it, can read and write the
+brain. Web pages are kept out: a request arriving over loopback must be addressed
+to `localhost` or a loopback address, and a request with an `Origin` other than
+the daemon's own is refused. A reverse proxy on the same machine has to send a
+local `Host`.
 
 `GET /health`, `GET /v1/projects`, `GET /v1/graph`, `GET /v1/stats`,
 `GET /v1/sessions`, `GET /v1/read`, `GET /v1/node`, and the POST actions
@@ -275,6 +322,7 @@ just bench   # recall against transcript search, see ../bench/README.md
 | `src/config.rs` | `AGENT_BRAIN_*` configuration and key files |
 | `src/client.rs` | Local brain facade and HTTP client |
 | `src/server.rs` | Axum JSON API and background encode/spool worker |
+| `src/secure.rs`, `src/secure/` | Invites, joined hosts and the encrypted channel |
 | `src/setup.rs` | `agent-brain setup`: settings, hooks and service |
 | `src/hook.rs` | Hook envelope, automatic capture and recall, local spool |
 | `src/bin/agent-brain.rs` | CLI: setup, init, recall, note, reflect, search, read, sessions, graph, projects, stats, hook, serve |

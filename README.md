@@ -59,19 +59,18 @@ cargo install --locked agent-brain
 - Reflection sends session text to `AGENT_BRAIN_LLM_URL`, and the `openai`
   embedder sends text to `AGENT_BRAIN_EMBED_URL`. Use local models if it must not
   leave your machine.
-- The HTTP API has no authentication. Keep it on loopback.
+- The plain HTTP API has no authentication and answers this machine only. Other
+  machines [join](docs/reference.md#multiple-machines) with an invite code and
+  talk to it encrypted.
 
 ## How it works
 
 One machine (the **primary**) owns the brain at
 `~/.local/share/agent-brain` (override with `AGENT_BRAIN_ROOT`). Other machines
-can run a local **gateway** on `127.0.0.1:4319` with
-`AGENT_BRAIN_REMOTE_URL` set to an SSH-forwarded port for the primary. The
-gateway forwards every API request to the primary while it is reachable, and
-falls back to its own local store when it is not. Locally captured sessions,
-events and session ends are replayed to the primary when the connection
-returns. The primary stays bound to loopback; the SSH tunnel does the
-forwarding.
+join it and run a local **gateway** on `127.0.0.1:4319`. The gateway forwards
+every API request to the primary, encrypted, while it is reachable, and falls
+back to its own local store when it is not. Locally captured sessions, events and
+session ends are replayed to the primary when the connection returns.
 
 Sessions belong to a `Project` inferred from the working directory (git root,
 then the nearest project manifest, else the directory itself) or passed
