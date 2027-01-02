@@ -103,6 +103,12 @@ leak in. The later 40% of each type are marked `test`: tune on
   needs.
 - `behaviour`: a model describes what it would do, without doing it, and a second
   model checks the plan. The type columns show this, except `nothing`.
+- `items` counts checklist items met, so a case missing one of several still shows
+  the rest.
+- `held by the brain` is whether what a case needs was stored when its task was
+  asked, which tells a miss in extraction from a miss in recall. The judge sees
+  the 25 entries sharing the most words with the case, so it can miss some.
+- The replayed brain is kept beside the results as `<time>.store`.
 - Standing rules are set by hand, so a replayed brain has none. What the live
   hooks would add from them is not measured.
 - `none` is the control arm with no memory. A case it passes does not test memory.

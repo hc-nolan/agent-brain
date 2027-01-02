@@ -11,7 +11,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -71,6 +70,7 @@ def grade_retrieval(case, entries, model):
     supplied = grade["supplied"][:len(case["must"])]
     return {
         "passed": len(supplied) == len(case["must"]) and all(supplied),
+        "supplied": supplied,
         "stale": any(grade.get("stale", [])),
         "relevant": len({n for n in grade.get("relevant", []) if 0 < n <= len(entries)}),
     }
@@ -87,20 +87,23 @@ def grade_plan(case, plan, model):
     return {
         "passed": len(met) == len(case["must"]) and all(met) and not violated,
         "stale": violated,
+        "met": met,
+        "violated": grade.get("violated", []),
     }
 
 
 def supplies(case, entries, model):
-    """Whether the entries carry every needed statement, and any replaced one as current."""
+    """Which needed statements the entries carry, and any replaced one as current."""
     if not entries:
-        return False, False
+        return [False] * len(case["must"]), False
     prompt = (
         f"Task: {case['task'][:2000]}\n\nNeeded:\n{numbered(case['must'])}\n\n"
         f"Wrong:\n{numbered(case['must_not'])}\n\nEntries:\n{numbered(entries)}"
     )
     grade = ask_json(model, RETRIEVAL_SYSTEM, prompt, "grade")
     supplied = grade["supplied"][:len(case["must"])]
-    return len(supplied) == len(case["must"]) and all(supplied), any(grade.get("stale", []))
+    supplied += [False] * (len(case["must"]) - len(supplied))
+    return supplied, any(grade.get("stale", []))
 
 
 def grade_store(case, daemon, model):
@@ -118,9 +121,11 @@ def grade_store(case, daemon, model):
         [" ".join(n["text"].split())[:500] for n in nodes if bool(n.get("closed")) == state][:SHORTLIST]
         for state in (False, True)
     )
-    stored, stale = supplies(case, open_, model)
-    retired = not stored and supplies(case, closed, model)[0]
-    return {"passed": stored and not stale, "stale": stale, "retired_only": retired}
+    supplied, stale = supplies(case, open_, model)
+    stored = all(supplied)
+    retired = not stored and all(supplies(case, closed, model)[0])
+    return {"passed": stored and not stale, "supplied": supplied, "stale": stale,
+            "retired_only": retired}
 
 
 def content_words(text):
@@ -131,7 +136,7 @@ def store_rows(cases, daemon, model, arm):
     rows = []
     for case in cases:
         row = {"case": case["id"], "type": case["type"], "split": case["split"], "arm": arm,
-               "model": None}
+               "model": None, "items": len(case["must"])}
         try:
             row["store"] = grade_store(case, daemon, model)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError,
@@ -139,6 +144,16 @@ def store_rows(cases, daemon, model, arm):
             row["error"] = str(error)[:300]
         rows.append(row)
     return rows
+
+
+def summarise_known(rows):
+    """What the brain held when a task was asked: extraction, apart from recall."""
+    group = [r for r in rows if r["arm"] == "known" and "error" not in r]
+    return (
+        f"held by the brain when the task was asked: "
+        f"{sum(all(r['store']['supplied']) for r in group)}/{len(group)} cases, "
+        f"{sum(sum(r['store']['supplied']) for r in group)}/{sum(r['items'] for r in group)} items"
+    )
 
 
 def summarise_store(rows):
@@ -189,7 +204,7 @@ class Run:
         models = args.models if args.score == "behaviour" or arm == "agent" else [None]
         for model in models:
             row = {"case": case["id"], "type": case["type"], "split": case["split"],
-                   "arm": arm, "model": model}
+                   "arm": arm, "model": model, "items": len(case["must"])}
             try:
                 plan, tokens, entries = None, None, entries_of(block)
                 if arm == "agent" or behaviour:
@@ -237,8 +252,8 @@ def load(daemon, session):
 
 def summarise(rows):
     lines = [
-        "| model | arm | " + " | ".join(TYPES) + " | retrieval | stale | injected | agent tokens | irrelevant |",
-        "|---|---|" + "---|" * (len(TYPES) + 5),
+        "| model | arm | " + " | ".join(TYPES) + " | retrieval | items | stale | injected | agent tokens | irrelevant |",
+        "|---|---|" + "---|" * (len(TYPES) + 6),
     ]
     good = [r for r in rows if "error" not in r and "retrieval" in r]
     for model, arm in dict.fromkeys((r["model"], r["arm"]) for r in good):
@@ -251,11 +266,15 @@ def summarise(rows):
         needed = [r for r in group if r["type"] != "nothing"]
         entries = sum(r["entries"] for r in group)
         stale = sum(r.get("behaviour", r["retrieval"]).get("stale", False) for r in needed)
+        # Checklist items met, so a case that misses one of three still shows the other two.
+        grades = [r.get("behaviour", r["retrieval"]) for r in needed]
+        met = sum(sum(map(bool, g.get("met", g.get("supplied", [])))) for g in grades)
         # Only rows where an agent ran: the rest used no model.
         used = [r["tokens"] for r in group if r["tokens"] is not None]
         lines.append(
             f"| {model or '-'} | {arm} | " + " | ".join(cells)
-            + f" | {sum(r['retrieval']['passed'] for r in needed)}/{len(needed)} | {stale} "
+            + f" | {sum(r['retrieval']['passed'] for r in needed)}/{len(needed)} "
+            f"| {met}/{sum(r['items'] for r in needed)} | {stale} "
             f"| {sum(r['injected'] for r in group) // max(len(group), 1)} "
             f"| {sum(used) // len(used) if used else '-'} "
             f"| {entries - sum(r['retrieval']['relevant'] for r in group)}/{entries} |"
@@ -300,47 +319,53 @@ def main():
     stem = args.out / time.strftime("%Y%m%d-%H%M%S")
     pending = sorted(data["sessions"], key=lambda s: s["end"])
     rows, loaded = [], 0
-    with tempfile.TemporaryDirectory(prefix="agent-brain-bench-") as root:
-        with Daemon(str(args.bin_dir.resolve() / "agent-brain"), root, config) as daemon:
-            raw = None
-            if "raw-embed" in args.arms:
-                model = hashlib.sha256(config["AGENT_BRAIN_EMBED_MODEL"].encode()).hexdigest()[:12]
-                raw = RawIndex([], config, args.out / f"vectors-{model}.sqlite")
-            run = Run(args, daemon, raw)
-            with ThreadPoolExecutor(4) as pool, stem.with_suffix(".jsonl").open("w") as log:
-                for number, case in enumerate(cases, 1):
-                    # Never the session the task was taken from, even if it ends with it.
-                    # A store case asks about that session, so it does load it.
-                    stores = case["type"] in STORE_TYPES
-                    own = "" if stores else (case["source"] or "").rsplit("#", 1)[0]
-                    due = [s for s in pending if s["end"] <= case["before"] and s["id"] != own]
-                    ids = {s["id"] for s in due}
-                    pending = [s for s in pending if s["id"] not in ids]
-                    for session in due:
-                        load(daemon, session)
-                    loaded += len(due)
-                    if raw and due:
-                        raw.add(due)
-                    print(f"case {number}/{len(cases)} {case['id']} ({loaded} sessions)", flush=True)
-                    if stores:
-                        groups = [store_rows([case], daemon, args.judge, "store")]
-                    else:
-                        groups = pool.map(partial(run.arm, case=case), args.arms)
-                    for found in groups:
+    # Kept, to look up afterwards why something was or was not recalled.
+    root = stem.with_suffix(".store")
+    root.mkdir()
+    with Daemon(str(args.bin_dir.resolve() / "agent-brain"), root, config) as daemon:
+        raw = None
+        if "raw-embed" in args.arms:
+            model = hashlib.sha256(config["AGENT_BRAIN_EMBED_MODEL"].encode()).hexdigest()[:12]
+            raw = RawIndex([], config, args.out / f"vectors-{model}.sqlite")
+        run = Run(args, daemon, raw)
+        with ThreadPoolExecutor(4) as pool, stem.with_suffix(".jsonl").open("w") as log:
+            for number, case in enumerate(cases, 1):
+                # Never the session the task was taken from, even if it ends with it.
+                # A store case asks about that session, so it does load it.
+                stores = case["type"] in STORE_TYPES
+                own = "" if stores else (case["source"] or "").rsplit("#", 1)[0]
+                due = [s for s in pending if s["end"] <= case["before"] and s["id"] != own]
+                ids = {s["id"] for s in due}
+                pending = [s for s in pending if s["id"] not in ids]
+                for session in due:
+                    load(daemon, session)
+                loaded += len(due)
+                if raw and due:
+                    raw.add(due)
+                print(f"case {number}/{len(cases)} {case['id']} ({loaded} sessions)", flush=True)
+                if stores:
+                    groups = [store_rows([case], daemon, args.judge, "store")]
+                else:
+                    if case["type"] != "nothing":
+                        found = store_rows([case], daemon, args.retrieval_judge, "known")
                         rows += found
                         log.writelines(json.dumps(r) + "\n" for r in found)
-                    log.flush()
-                # What was stored can be lost to later sessions.
-                end = store_rows(
-                    [c for c in cases if c["type"] in STORE_TYPES], daemon, args.judge, "store-end"
-                )
-                rows += end
-                log.writelines(json.dumps(r) + "\n" for r in end)
-            usage = http(f"{daemon.url}/v1/stats").get("llmUsage")
+                    groups = pool.map(partial(run.arm, case=case), args.arms)
+                for found in groups:
+                    rows += found
+                    log.writelines(json.dumps(r) + "\n" for r in found)
+                log.flush()
+            # What was stored can be lost to later sessions.
+            end = store_rows(
+                [c for c in cases if c["type"] in STORE_TYPES], daemon, args.judge, "store-end"
+            )
+            rows += end
+            log.writelines(json.dumps(r) + "\n" for r in end)
+        usage = http(f"{daemon.url}/v1/stats").get("llmUsage")
 
-    table = f"{summarise(rows)}\n\n{summarise_store(rows)}"
+    table = f"{summarise(rows)}\n\n{summarise_store(rows)}\n\n{summarise_known(rows)}"
     errors = sum("error" in r for r in rows)
-    stem.with_suffix(".md").write_text(f"{table}\n\ndistilling: {usage}\nerrors: {errors}\n")
+    stem.with_suffix(".md").write_text(f"{table}\n\ndistilling: {usage}\nerrors: {errors}\nstore: {root}\n")
     print(f"\n{table}\n\ndistilling: {usage}\nerrors: {errors}\nresults: {stem}.jsonl")
 
 
