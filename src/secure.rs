@@ -15,9 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snow::{Builder, StatelessTransportState};
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -189,6 +188,8 @@ fn nonce(number: u64, chunk: usize) -> Result<u64, SecureError> {
 
 #[derive(Serialize, Deserialize)]
 struct RequestHead {
+    /// The same when a request is sent again.
+    id: String,
     method: String,
     path: String,
 }
@@ -234,11 +235,23 @@ struct Invite {
     expires: u64,
 }
 
-/// The files here are read, changed and replaced whole.
-static FILES: Mutex<()> = Mutex::new(());
+const LOCK: &str = "secure.lock";
 const SERVER_KEY: &str = "server-key.json";
 const HOSTS: &str = "hosts.json";
 const INVITES: &str = "invites.json";
+
+/// The files here are read, changed and replaced whole, by the daemon and by the
+/// CLI; whoever does so holds this lock until it drops the returned file.
+fn lock_files(root: &Path) -> Result<File, SecureError> {
+    fs::create_dir_all(root)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(LOCK))?;
+    file.lock()?;
+    Ok(file)
+}
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, SecureError> {
     match fs::read(path) {
@@ -256,9 +269,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), SecureError> {
 
 /// This brain's own keypair, made the first time it is needed.
 fn server_key(root: &Path) -> Result<Keypair, SecureError> {
-    let _files = FILES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _files = lock_files(root)?;
     let path = root.join(SERVER_KEY);
     if let Some(key) = read_json(&path)? {
         return Ok(key);
@@ -281,15 +292,13 @@ pub fn invite(root: &Path, lifetime: Duration) -> Result<String, SecureError> {
         fingerprint: Code::fingerprint_of(&key),
         secret: random()?,
     };
-    let _files = FILES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _files = lock_files(root)?;
     let path = root.join(INVITES);
     let mut invites: Vec<Invite> = read_json(&path)?.unwrap_or_default();
     invites.retain(|invite| invite.expires > now());
     invites.push(Invite {
         secret_hash: encode(&digest(&code.secret)),
-        expires: now() + lifetime.as_secs(),
+        expires: now().saturating_add(lifetime.as_secs()),
     });
     write_json(&path, &invites)?;
     Ok(code.encode())
@@ -303,9 +312,7 @@ fn admit(root: &Path, request: &JoinRequest, key: &str) -> Result<(), SecureErro
         return Err(message("a host needs a name of up to 64 characters"));
     }
     let hash = encode(&digest(&decode(&request.secret)?));
-    let _files = FILES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _files = lock_files(root)?;
     let path = root.join(INVITES);
     let mut invites: Vec<Invite> = read_json(&path)?.unwrap_or_default();
     let found = invites
@@ -331,9 +338,7 @@ pub fn hosts(root: &Path) -> Result<Vec<Host>, SecureError> {
 
 /// Takes a host off the list; its open sessions stop with its next request.
 pub fn revoke(root: &Path, name: &str) -> Result<bool, SecureError> {
-    let _files = FILES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _files = lock_files(root)?;
     let mut listed = hosts(root)?;
     let before = listed.len();
     listed.retain(|host| host.name != name);
@@ -401,6 +406,28 @@ mod tests {
         assert_eq!(hosts(dir.path()).unwrap()[0].key, "first");
         assert!(revoke(dir.path(), "laptop").unwrap());
         assert!(!revoke(dir.path(), "laptop").unwrap());
+    }
+
+    #[test]
+    fn invites_made_at_once_all_work() {
+        let dir = crate::test_util::TempDir::new("invites");
+        let codes: Vec<String> = std::thread::scope(|scope| {
+            let making: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| invite(dir.path(), Duration::from_secs(60)).unwrap()))
+                .collect();
+            making
+                .into_iter()
+                .map(|made| made.join().unwrap())
+                .collect()
+        });
+        for (index, code) in codes.iter().enumerate() {
+            let code = Code::parse(code).unwrap();
+            let request = JoinRequest {
+                secret: encode(&code.secret),
+                name: format!("host-{index}"),
+            };
+            admit(dir.path(), &request, &index.to_string()).unwrap();
+        }
     }
 
     #[test]

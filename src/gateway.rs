@@ -1,8 +1,8 @@
 //! Remote gateway mode.
 //!
 //! A daemon configured with `AGENT_BRAIN_REMOTE_URL` sits in front of a local
-//! fallback store. Requests are forwarded to the remote brain when it is
-//! reachable; when it is not, hooks and recalls are served by the local store.
+//! fallback store. Once its host has joined that brain, requests are forwarded
+//! there, encrypted, when it is reachable; when it is not, hooks and recalls are served by the local store.
 //! Events captured while offline are later synced back to the remote brain.
 
 use crate::brain::Brain;
@@ -11,7 +11,7 @@ use crate::server::AppState;
 use crate::transcripts::{EventRow, SessionRow};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
@@ -99,7 +99,15 @@ impl Gateway {
         self.sync_failures.store(0, Ordering::Release);
     }
 
+    pub fn is_joined(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Whether to forward. A host that has not joined sends nothing.
     pub async fn available(&self) -> bool {
+        if !self.is_joined() {
+            return false;
+        }
         if let Some(cached) = *self
             .availability
             .lock()
@@ -138,7 +146,6 @@ impl Gateway {
         &self,
         method: &Method,
         uri: &Uri,
-        headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Response, ForwardError> {
         let path = uri
@@ -152,7 +159,7 @@ impl Gateway {
         } else {
             Duration::from_secs(5)
         };
-        let reply = self.send(method, path, headers, body, timeout).await?;
+        let reply = self.send(method, path, body, timeout).await?;
         let mut builder = Response::builder().status(reply.status);
         if let Some(content_type) = reply.content_type {
             builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
@@ -162,92 +169,31 @@ impl Gateway {
             .map_err(|error| ForwardError::Failed(error.to_string()))
     }
 
-    /// One request to the remote brain, encrypted if this host has joined it.
+    /// One request to the remote brain, encrypted.
     async fn send(
         &self,
         method: &Method,
         path: &str,
-        headers: &HeaderMap,
         body: &[u8],
         timeout: Duration,
     ) -> Result<Reply, ForwardError> {
-        if let Some(channel) = &self.channel {
-            return channel
-                .request(method.as_str(), path, body, timeout)
-                .await
-                .map_err(|error| match error {
-                    ChannelError::NotSent(error) => ForwardError::Connect(error),
-                    ChannelError::Failed(error) => ForwardError::Failed(error),
-                });
-        }
-        let url = format!("{}{}", self.base, path);
-        let method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-            .map_err(|error| ForwardError::Failed(error.to_string()))?;
-        let mut request = self.client.request(method, url).timeout(timeout);
-        for (name, value) in headers {
-            let name_text = name.as_str().to_ascii_lowercase();
-            if matches!(
-                name_text.as_str(),
-                "host"
-                    | "origin"
-                    | "content-length"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "transfer-encoding"
-                    | "upgrade"
-            ) {
-                continue;
-            }
-            if let (Ok(req_name), Ok(req_value)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
-                reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                request = request.header(req_name, req_value);
-            }
-        }
-        if !body.is_empty() {
-            request = request.body(body.to_vec());
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) if error.is_connect() => {
-                return Err(ForwardError::Connect(error.to_string()));
-            }
-            Err(error) => return Err(ForwardError::Failed(error.to_string())),
+        let Some(channel) = &self.channel else {
+            return Err(ForwardError::Connect("this host has not joined".into()));
         };
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(String::from);
-        let body = response
-            .bytes()
+        channel
+            .request(method.as_str(), path, body, timeout)
             .await
-            .map_err(|error| ForwardError::Failed(error.to_string()))?
-            .to_vec();
-        Ok(Reply {
-            status,
-            content_type,
-            body,
-        })
+            .map_err(|error| match error {
+                ChannelError::NotSent(error) => ForwardError::Connect(error),
+                ChannelError::Failed(error) => ForwardError::Failed(error),
+            })
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
         let reply = self
             .send(
                 &Method::POST,
                 path,
-                &headers,
                 body.to_string().as_bytes(),
                 Duration::from_secs(60),
             )
@@ -282,13 +228,7 @@ impl Gateway {
         }
         let target = format!("{path}?{}", url.query().unwrap_or_default());
         let reply = self
-            .send(
-                &Method::GET,
-                &target,
-                &HeaderMap::new(),
-                &[],
-                Duration::from_secs(20),
-            )
+            .send(&Method::GET, &target, &[], Duration::from_secs(20))
             .await
             .map_err(|error| format!("remote GET {path}: {}", error.text()))?;
         if !(200..300).contains(&reply.status) {
@@ -323,10 +263,7 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
                 .into_response();
         }
     };
-    match gateway
-        .forward(&parts.method, &parts.uri, &parts.headers, &bytes)
-        .await
-    {
+    match gateway.forward(&parts.method, &parts.uri, &bytes).await {
         Ok(response) => response,
         Err(ForwardError::Connect(error)) => {
             eprintln!(

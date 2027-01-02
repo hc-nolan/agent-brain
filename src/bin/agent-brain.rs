@@ -26,6 +26,7 @@ use agent_brain::brain::{
 use agent_brain::client::{Api, ClientError};
 use agent_brain::secure;
 use agent_brain::server;
+use agent_brain::setup::RemoteSettings;
 use agent_brain::workspace::default_root;
 use std::collections::HashMap;
 use std::env;
@@ -311,11 +312,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "invite" => {
-            let minutes = flags
-                .get("ttl")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(10);
-            let code = secure::invite(&default_root(), Duration::from_secs(minutes * 60))?;
+            let minutes = match flags.get("ttl") {
+                None => 10,
+                Some(value) => value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|minutes| *minutes > 0)
+                    .unwrap_or_else(|| usage(Some("--ttl takes a number of minutes"))),
+            };
+            let lifetime = Duration::from_secs(minutes.saturating_mul(60));
+            let code = secure::invite(&default_root(), lifetime)?;
             let port = env::var("AGENT_BRAIN_PORT").unwrap_or_else(|_| "4319".to_string());
             let address = lan_address().unwrap_or_else(|| "<this machine>".to_string());
             println!("On the host to add, within {minutes} minutes:\n");
@@ -336,9 +342,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .cloned()
                 .or_else(machine_name)
                 .ok_or("cannot tell this machine's name; pass --name")?;
-            secure::client::join(&default_root(), url, code, &name).await?;
-            let env_file = agent_brain::setup::set_remote(url.trim_end_matches('/'))?;
-            println!("joined as {name}; settings saved to {}", env_file.display());
+            let root = default_root();
+            // Checked first, so that a problem here does not spend the code.
+            let settings = RemoteSettings::prepare(url.trim_end_matches('/'), &root)?;
+            secure::client::join(&root, url, code, &name).await?;
+            settings.save()?;
+            println!(
+                "joined as {name}; settings saved to {}",
+                settings.env_file.display()
+            );
             println!("Run `agent-brain setup` to start, or restart, this machine's daemon.");
         }
         "hosts" if positional.first().is_some_and(|action| action == "revoke") => {
@@ -350,11 +362,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("revoked {name}");
         }
-        "hosts" => {
+        "hosts" if positional.first().is_none_or(|action| action == "list") => {
             for host in secure::hosts(&default_root())? {
                 println!("{}  joined {}", host.name, host.added);
             }
         }
+        "hosts" => usage(Some("hosts takes list or revoke <name>")),
         "serve" => {
             let port = env::var("AGENT_BRAIN_PORT")
                 .ok()

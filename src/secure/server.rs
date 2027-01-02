@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use snow::StatelessTransportState;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,12 +29,38 @@ const MAX_UNPROVEN: usize = 64;
 const MAX_PROVEN: usize = 256;
 /// How far behind the newest request a late one is still taken.
 const WINDOW: usize = 1024;
+const REMEMBERED: usize = 4096;
 
 #[derive(Clone)]
 struct Secure {
     root: Arc<PathBuf>,
     api: Router,
     sessions: Arc<Mutex<HashMap<[u8; SESSION_ID], Arc<Session>>>>,
+    done: Arc<Mutex<Done>>,
+}
+
+/// Ids of the latest requests run, in any session. A host whose reply is lost to
+/// a forged "no such session" sends the same request again in a new one.
+#[derive(Default)]
+struct Done {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl Done {
+    /// Whether `id` is new.
+    fn record(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        if self.order.len() > REMEMBERED
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
 }
 
 struct Session {
@@ -77,11 +103,12 @@ impl Used {
 }
 
 /// `POST /v1/secure`, serving `api` to the hosts listed under `root`.
-pub(crate) fn router(root: Arc<PathBuf>, api: Router) -> Router {
+pub fn router(root: Arc<PathBuf>, api: Router) -> Router {
     let state = Secure {
         root,
         api,
         sessions: Arc::default(),
+        done: Arc::default(),
     };
     Router::new()
         .route(KEY_PATH, get(key))
@@ -184,9 +211,14 @@ impl Secure {
             match hosts(&self.root) {
                 Ok(hosts) if hosts.iter().any(|host| host.key == session.peer) => {
                     lock(&session.used).proven = true;
-                    self.call(&head, body).await
+                    if lock(&self.done).record(&head.id) {
+                        self.call(&head, body).await
+                    } else {
+                        answered(StatusCode::CONFLICT, "request already run")
+                    }
                 }
-                Ok(_) => return refused(StatusCode::FORBIDDEN, "this host has not joined"),
+                // Sealed, so that the host can trust nothing was done.
+                Ok(_) => answered(StatusCode::FORBIDDEN, "this host has not joined"),
                 Err(error) => Err(error),
             }
         };
@@ -198,18 +230,13 @@ impl Secure {
 
     fn join(&self, body: &[u8], peer: &str) -> Result<Vec<u8>, SecureError> {
         let request: JoinRequest = serde_json::from_slice(body)?;
-        let (status, answer) = match admit(&self.root, &request, peer) {
+        match admit(&self.root, &request, peer) {
             Ok(()) => {
                 eprintln!("agent-brain: host {:?} joined", request.name.trim());
-                (StatusCode::OK, json!({ "ok": true }))
+                answered(StatusCode::OK, "joined")
             }
-            Err(error) => (StatusCode::FORBIDDEN, json!({ "error": error.to_string() })),
-        };
-        let head = ReplyHead {
-            status: status.as_u16(),
-            content_type: Some("application/json".into()),
-        };
-        framed(&head, &serde_json::to_vec(&answer)?)
+            Err(error) => answered(StatusCode::FORBIDDEN, &error.to_string()),
+        }
     }
 
     async fn call(&self, head: &RequestHead, body: &[u8]) -> Result<Vec<u8>, SecureError> {
@@ -237,6 +264,16 @@ impl Secure {
     }
 }
 
+/// A reply of this module's own, to be sealed like the API's.
+fn answered(status: StatusCode, text: &str) -> Result<Vec<u8>, SecureError> {
+    let head = ReplyHead {
+        status: status.as_u16(),
+        content_type: Some("application/json".into()),
+    };
+    let key = if status.is_success() { "ok" } else { "error" };
+    framed(&head, &serde_json::to_vec(&json!({ key: text }))?)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -246,6 +283,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_request_id_is_noticed_until_it_ages_out() {
+        let mut done = Done::default();
+        assert!(done.record("first"));
+        assert!(!done.record("first"));
+        for number in 0..REMEMBERED {
+            assert!(done.record(&number.to_string()));
+        }
+        assert!(done.record("first"));
+    }
 
     #[test]
     fn a_request_number_is_accepted_once() {

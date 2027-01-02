@@ -23,14 +23,14 @@ loads it through `EnvironmentFile=`.
 | `AGENT_BRAIN_LLM_HEADERS` | optional JSON object of extra request headers |
 | `AGENT_BRAIN_LOG_REQUESTS` | set to `1` to log HTTP requests to stderr |
 | `AGENT_BRAIN_URL` | when set, the CLI and MCP server act as clients of a running daemon; otherwise the CLI and MCP server auto-detect a daemon on `127.0.0.1:4319` and fall back to the local store |
-| `AGENT_BRAIN_REMOTE_URL` | gateway mode for `agent-brain serve`: forward requests to this remote daemon while its `/health` is reachable, otherwise serve locally and sync captured transcripts back when it returns; `agent-brain join` sets it, and a joined machine encrypts what it forwards |
+| `AGENT_BRAIN_REMOTE_URL` | gateway mode for `agent-brain serve`: forward requests to this remote daemon while its `/health` is reachable, otherwise serve locally and sync captured transcripts back when it returns; `agent-brain join` sets it, and nothing is forwarded from a machine that has not joined |
 | `AGENT_BRAIN_SESSION` | MCP server default session |
 
 ## Multiple machines
 
 One machine's daemon holds the brain; the others join it and run their daemon as
 a gateway in front of it. Traffic between them is encrypted and authenticated
-over plain HTTP, so it needs no TLS and no tunnel.
+over plain HTTP, so it needs no TLS.
 
 On the primary, set `AGENT_BRAIN_HOST=0.0.0.0` in `~/.config/agent-brain/env`,
 restart the daemon, and make a code:
@@ -54,6 +54,8 @@ after joining. Hooks, CLI, MCP and the Herdr mod there keep pointing at
 agent-brain hosts                   # on the primary
 agent-brain hosts revoke <name>     # takes effect on the host's next request
 ```
+
+Until a machine has joined, its gateway sends nothing and records locally.
 
 While the primary cannot be reached, or has revoked the host, the gateway answers
 from its local fallback store (and the `/health` JSON reports `gateway: true`,
@@ -79,22 +81,6 @@ channel you trust, and if `join` says it has been used, check `hosts`. The key
 files (`server-key.json` on the primary, `join.json` on a host, both in
 `AGENT_BRAIN_ROOT`) are owner-only; whoever copies `join.json` has that host's
 access until you revoke it.
-
-### SSH tunnel instead
-
-A host can reach a loopback-only primary through SSH, without joining:
-
-```bash
-ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
-  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-  -L 127.0.0.1:4320:127.0.0.1:4319 primary-host
-
-# ~/.config/agent-brain/env on the secondary
-AGENT_BRAIN_EMBED=hash
-AGENT_BRAIN_REMOTE_URL=http://127.0.0.1:4320
-```
-
-Write that file before running `agent-brain setup` there, and setup will use it.
 
 ### Updating every machine
 

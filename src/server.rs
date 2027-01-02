@@ -84,7 +84,7 @@ impl AppState {
         let mut state = Self::new(default_root(), embedder, llm);
         if let Ok(remote) = std::env::var("AGENT_BRAIN_REMOTE_URL") {
             state = state.with_remote(&remote);
-            // A host that has joined talks to its brain encrypted.
+            // Without having joined, the gateway records locally only.
             if let Some(joined) = secure::client::joined(state.root_path())? {
                 state = state.with_joined(joined);
             }
@@ -146,6 +146,14 @@ pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
         "agent-brain listening on http://{host}:{port} (root {}, embedder {embedder}, llm {llm})",
         state.root_path().display()
     );
+    if let Some(gateway) = &state.gateway
+        && !gateway.is_joined()
+    {
+        eprintln!(
+            "agent-brain gateway: this host has not joined {}, so sessions stay here; run `agent-brain invite` there and `agent-brain join` here, then restart",
+            gateway.base()
+        );
+    }
     crate::gateway::sync_tick(&state).await;
     let worker_state = state.clone();
     tokio::spawn(async move {
@@ -515,6 +523,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     {
         map.insert("gateway".into(), json!(true));
         map.insert("remote".into(), json!(gateway.base()));
+        map.insert("joined".into(), json!(gateway.is_joined()));
         map.insert("pendingSync".into(), json!(gateway.is_pending()));
         map.insert("remoteReachable".into(), json!(gateway.last_reachable()));
     }

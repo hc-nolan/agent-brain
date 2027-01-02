@@ -2,8 +2,8 @@
 
 use super::{
     Code, HANDSHAKE, JOIN, JoinRequest, KEY_PATH, Keypair, MESSAGE, PATH, REQUEST, ReplyHead,
-    RequestHead, SESSION_ID, SecureError, decode, encode, framed, message, open, read_json, seal,
-    unframed, write_json,
+    RequestHead, SESSION_ID, SecureError, decode, encode, framed, message, open, random, read_json,
+    seal, unframed, write_json,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -84,28 +84,32 @@ impl Channel {
         body: &[u8],
         timeout: Duration,
     ) -> Result<Reply, ChannelError> {
+        let not_sent = |error: SecureError| ChannelError::NotSent(error.to_string());
         let head = RequestHead {
+            id: encode(&random::<16>().map_err(not_sent)?),
             method: method.into(),
             path: path.into(),
         };
-        let plain =
-            framed(&head, body).map_err(|error| ChannelError::NotSent(error.to_string()))?;
-        let mut retried = false;
+        let plain = framed(&head, body).map_err(not_sent)?;
+        // Once posted, the request may have run: only a sealed reply says
+        // otherwise, as anyone can forge the rest.
+        let mut posted = false;
         loop {
-            let session = self.session().await?;
+            let unsent = |error: ChannelError| match error {
+                ChannelError::NotSent(text) if posted => ChannelError::Failed(text),
+                other => other,
+            };
+            let session = self.session().await.map_err(unsent)?;
             let number = session.next.fetch_add(1, Ordering::Relaxed);
             let sealed = seal(&session.transport, number, &plain)
-                .map_err(|error| ChannelError::NotSent(error.to_string()))?;
+                .map_err(|error| unsent(not_sent(error)))?;
             let message = [&[REQUEST][..], &session.id, &number.to_be_bytes(), &sealed].concat();
-            let (status, answer) = self.post(message, timeout).await?;
+            let (status, answer) = self.post(message, timeout).await.map_err(unsent)?;
             // The brain forgets sessions when it restarts.
-            if status == StatusCode::UNAUTHORIZED && !retried {
-                retried = true;
+            if status == StatusCode::UNAUTHORIZED && !posted {
+                posted = true;
                 self.forget(&session).await;
                 continue;
-            }
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                return Err(ChannelError::NotSent(refusal(status, &answer)));
             }
             if !status.is_success() {
                 return Err(ChannelError::Failed(refusal(status, &answer)));
@@ -113,6 +117,10 @@ impl Channel {
             let failed = |error: SecureError| ChannelError::Failed(error.to_string());
             let plain = open(&session.transport, number, &answer).map_err(failed)?;
             let (head, body) = unframed::<ReplyHead>(&plain).map_err(failed)?;
+            // The API itself never answers 403 here, so this host is not listed.
+            if head.status == StatusCode::FORBIDDEN.as_u16() && path != JOIN {
+                return Err(ChannelError::NotSent(refusal(StatusCode::FORBIDDEN, body)));
+            }
             return Ok(Reply {
                 status: head.status,
                 content_type: head.content_type,

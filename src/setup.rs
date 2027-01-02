@@ -140,12 +140,8 @@ pub async fn run(options: SetupOptions) -> Result<()> {
         eprintln!("  {error}");
     }
 
-    let url = health_url(&env_file);
-    if url != "http://127.0.0.1:4319/health" {
-        println!(
-            "\nThe hooks look for the daemon on 127.0.0.1:4319. Set AGENT_BRAIN_URL={} where your agents run.",
-            url.trim_end_matches("/health")
-        );
+    if let Some(advice) = client_advice(&health_url(&env_file)) {
+        println!("\n{advice}");
     }
 
     if failed {
@@ -475,30 +471,69 @@ fn write_settings(env_file: &Path, settings: &Settings) -> Result<()> {
     write_file(env_file, &(lines.join("\n") + "\n"), 0o600)
 }
 
-/// Points this machine's daemon at another brain, keeping its other settings.
-/// A new file gets the hashing embedder, so that setup asks for no models.
-pub fn set_remote(url: &str) -> Result<PathBuf> {
-    let home = crate::util::home_dir().ok_or("cannot find the home directory")?;
-    let env_file = home.join(".config").join("agent-brain").join("env");
-    let text = match fs::read_to_string(&env_file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            "AGENT_BRAIN_EMBED=hash\n".to_string()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    write_file(&env_file, &with_remote(&text, url), 0o600)?;
-    Ok(env_file)
+/// This machine's settings, changed to point its daemon at another brain.
+pub struct RemoteSettings {
+    pub env_file: PathBuf,
+    text: String,
 }
 
-fn with_remote(text: &str, url: &str) -> String {
+impl RemoteSettings {
+    /// Other settings are kept. A new file gets the hashing embedder, so that
+    /// setup asks for no models. `root` is where joining keeps its record.
+    pub fn prepare(url: &str, root: &Path) -> Result<Self> {
+        let home = crate::util::home_dir().ok_or("cannot find the home directory")?;
+        let env_file = home.join(".config").join("agent-brain").join("env");
+        let text = match fs::read_to_string(&env_file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "AGENT_BRAIN_EMBED=hash\n".to_string()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let root = std::path::absolute(root)?;
+        let default = home.join(".local/share/agent-brain");
+        Ok(Self {
+            text: with_remote(&text, url, &root, &default)?,
+            env_file,
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write_file(&self.env_file, &self.text, 0o600)
+    }
+}
+
+/// The service does not see a shell's `AGENT_BRAIN_ROOT` or `XDG_DATA_HOME`, so
+/// a root other than the default is written down.
+fn with_remote(text: &str, url: &str, root: &Path, default: &Path) -> Result<String> {
     let mut lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim_start().starts_with("AGENT_BRAIN_REMOTE_URL="))
         .collect();
+    let saved = lines
+        .iter()
+        .filter_map(|line| line.trim().strip_prefix("AGENT_BRAIN_ROOT="))
+        .next_back()
+        .map(|value| value.trim().trim_matches(['"', '\'']));
+    let root_line = match saved {
+        Some(saved) if Path::new(saved) != root => {
+            return Err(format!(
+                "the settings keep the brain in {saved}, but this shell says {}; unset AGENT_BRAIN_ROOT and try again",
+                root.display()
+            )
+            .into());
+        }
+        None if root != default => {
+            let root = root.to_str().filter(|root| root.chars().all(is_root_plain));
+            let root = root.ok_or("the brain's directory has spaces or special characters")?;
+            Some(format!("AGENT_BRAIN_ROOT={root}"))
+        }
+        _ => None,
+    };
+    lines.extend(root_line.as_deref());
     let remote = format!("AGENT_BRAIN_REMOTE_URL={url}");
     lines.push(&remote);
-    lines.join("\n") + "\n"
+    Ok(lines.join("\n") + "\n")
 }
 
 /// Replaces a file whole, so a hook firing now sees the old or the new one.
@@ -757,6 +792,28 @@ fn health_url(env_file: &Path) -> String {
         setting("AGENT_BRAIN_HOST", "127.0.0.1"),
         setting("AGENT_BRAIN_PORT", "4319")
     )
+}
+
+/// What to tell someone whose daemon is not where the hooks look by default.
+fn client_advice(health_url: &str) -> Option<String> {
+    let url = health_url.trim_end_matches("/health");
+    let (host, port) = url.trim_start_matches("http://").rsplit_once(':')?;
+    let local = host == "localhost" || host.starts_with("127.") || host == "::1";
+    if !local && host != "0.0.0.0" {
+        return Some(format!(
+            "The plain API answers loopback only, so nothing here can use a daemon bound to {host}. Set AGENT_BRAIN_HOST=0.0.0.0 and restart it."
+        ));
+    }
+    let local_url = if host == "0.0.0.0" {
+        format!("http://127.0.0.1:{port}")
+    } else {
+        url.to_string()
+    };
+    (local_url != "http://127.0.0.1:4319").then(|| {
+        format!(
+            "The hooks look for the daemon on 127.0.0.1:4319. Set AGENT_BRAIN_URL={local_url} where your agents run."
+        )
+    })
 }
 
 async fn healthy(url: &str) -> bool {
@@ -1094,6 +1151,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dim(), Some(HASH_DIM as i64));
+    }
+
+    #[test]
+    fn joining_writes_down_a_root_the_service_would_not_find() {
+        let default = Path::new("/home/a/.local/share/agent-brain");
+        let text = "AGENT_BRAIN_EMBED=hash\nAGENT_BRAIN_REMOTE_URL=http://old\n";
+        assert_eq!(
+            with_remote(text, "http://new", default, default).unwrap(),
+            "AGENT_BRAIN_EMBED=hash\nAGENT_BRAIN_REMOTE_URL=http://new\n"
+        );
+        let other = Path::new("/data/agent-brain");
+        let moved = with_remote(text, "http://new", other, default).unwrap();
+        assert!(moved.contains("AGENT_BRAIN_ROOT=/data/agent-brain\n"));
+        assert_eq!(
+            with_remote(&moved, "http://new", other, default).unwrap(),
+            moved
+        );
+        assert!(with_remote(&moved, "http://new", default, default).is_err());
+    }
+
+    #[test]
+    fn a_daemon_clients_cannot_reach_is_pointed_out() {
+        assert_eq!(client_advice("http://127.0.0.1:4319/health"), None);
+        assert_eq!(client_advice("http://0.0.0.0:4319/health"), None);
+        let moved = client_advice("http://0.0.0.0:4400/health").unwrap();
+        assert!(moved.contains("AGENT_BRAIN_URL=http://127.0.0.1:4400"));
+        let pinned = client_advice("http://192.168.1.5:4319/health").unwrap();
+        assert!(pinned.contains("AGENT_BRAIN_HOST=0.0.0.0"));
     }
 
     #[test]

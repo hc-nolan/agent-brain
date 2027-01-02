@@ -4,10 +4,18 @@ use agent_brain::client::HttpClient;
 use agent_brain::secure;
 use agent_brain::secure::client::{Channel, ChannelError, join, joined};
 use agent_brain::server::{AppState, router};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use common::TempDir;
 use serde_json::Value;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tower::ServiceExt;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -97,4 +105,133 @@ async fn a_joined_gateway_forwards_encrypted() {
         .unwrap();
     let stats: Value = HttpClient::new(&gateway).stats().await.unwrap();
     assert_eq!(stats, HttpClient::new(&url).stats().await.unwrap());
+}
+
+#[tokio::test]
+async fn other_machines_get_only_the_encrypted_endpoint() {
+    let home = TempDir::new("lan");
+    let app = router(AppState::new(home.path(), None, None));
+    let ask = async |method: &str, path: &str| {
+        let peer: SocketAddr = "192.168.1.50:50000".parse().unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "brain.lan:4319")
+            .extension(ConnectInfo(peer))
+            .body(Body::from(r#"{"session":"s1","text":"from outside"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    for (method, path) in [
+        ("GET", "/v1/stats"),
+        ("GET", "/v1/projects"),
+        ("POST", "/v1/note"),
+        ("GET", "/health/"),
+    ] {
+        assert_eq!(ask(method, path).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(
+        ask("GET", "/health").await,
+        (StatusCode::OK, r#"{"ok":true}"#.into())
+    );
+    assert_eq!(ask("GET", "/v1/secure/key").await.0, StatusCode::OK);
+}
+
+/// Stands between a host and its brain, keeping what is sent. While `forging`,
+/// it delivers each request and then answers with that status itself.
+struct Meddler {
+    url: String,
+    seen: Arc<Mutex<Vec<Bytes>>>,
+    forging: Arc<Mutex<Option<StatusCode>>>,
+    forged: Arc<AtomicBool>,
+}
+
+async fn meddle(brain: String) -> Meddler {
+    let seen: Arc<Mutex<Vec<Bytes>>> = Arc::default();
+    let forging: Arc<Mutex<Option<StatusCode>>> = Arc::default();
+    let forged: Arc<AtomicBool> = Arc::default();
+    let (kept, status, done) = (seen.clone(), forging.clone(), forged.clone());
+    let app = axum::Router::new().fallback(move |request: Request| {
+        let (brain, kept, status, done) =
+            (brain.clone(), kept.clone(), status.clone(), done.clone());
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = to_bytes(body, 1 << 20).await.unwrap();
+            kept.lock().unwrap().push(body.clone());
+            // A request message, as opposed to a handshake.
+            let is_request = body.first() == Some(&2);
+            let reply = reqwest::Client::new()
+                .request(parts.method, format!("{brain}{}", parts.uri.path()))
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let real = reply.status();
+            let bytes = reply.bytes().await.unwrap();
+            match *status.lock().unwrap() {
+                Some(forged) if is_request && !done.swap(true, Ordering::SeqCst) => {
+                    forged.into_response()
+                }
+                _ => (real, bytes).into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Meddler {
+        url,
+        seen,
+        forging,
+        forged,
+    }
+}
+
+#[tokio::test]
+async fn replayed_requests_and_forged_refusals_change_nothing() {
+    let (home, host) = (TempDir::new("meddle-brain"), TempDir::new("meddle-host"));
+    let url = brain(home.path()).await;
+    join(host.path(), &url, &code(home.path()), "laptop")
+        .await
+        .unwrap();
+    let meddler = meddle(url.clone()).await;
+    let channel = Channel::new(&meddler.url, joined(host.path()).unwrap().unwrap());
+    let note = async |text: &str| {
+        let body = serde_json::json!({ "session": "s1", "text": text }).to_string();
+        channel
+            .request("POST", "/v1/note", body.as_bytes(), WAIT)
+            .await
+    };
+    let facts = async || HttpClient::new(&url).stats().await.unwrap()["facts"].clone();
+
+    assert_eq!(note("The first thing.").await.unwrap().status, 200);
+    let sent = meddler.seen.lock().unwrap().last().unwrap().clone();
+    let replayed = reqwest::Client::new()
+        .post(format!("{url}/v1/secure"))
+        .body(sent)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), 400);
+    assert_eq!(facts().await, 1);
+
+    // "No such session" makes the host send again; the brain runs it once.
+    *meddler.forging.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        note("An unrelated second matter.").await.unwrap().status,
+        409
+    );
+    assert_eq!(facts().await, 2);
+
+    // An unsealed refusal does not say the request went nowhere.
+    meddler.forged.store(false, Ordering::SeqCst);
+    *meddler.forging.lock().unwrap() = Some(StatusCode::FORBIDDEN);
+    let refused = note("Third, about something else entirely.").await;
+    assert!(matches!(refused, Err(ChannelError::Failed(_))));
+    assert_eq!(facts().await, 3);
 }
