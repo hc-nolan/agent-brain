@@ -1,16 +1,18 @@
 //! Remote gateway mode.
 //!
 //! A daemon configured with `AGENT_BRAIN_REMOTE_URL` sits in front of a local
-//! fallback store. Requests are forwarded to the remote brain when it is
-//! reachable; when it is not, hooks and recalls are served by the local store.
+//! fallback store. Once its host has joined that brain, requests are forwarded
+//! there, encrypted, when it is reachable; when it is not, hooks and recalls are served by the local store.
 //! Events captured while offline are later synced back to the remote brain.
 
 use crate::brain::Brain;
+use crate::hook::{HookRequest, HookResponse};
+use crate::secure::client::{Channel, ChannelError, Joined, Reply};
 use crate::server::AppState;
 use crate::transcripts::{EventRow, SessionRow};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
@@ -32,9 +34,19 @@ enum ForwardError {
     Failed(String),
 }
 
+impl ForwardError {
+    fn text(&self) -> &str {
+        match self {
+            Self::Connect(text) | Self::Failed(text) => text,
+        }
+    }
+}
+
 pub struct Gateway {
     base: String,
     client: reqwest::Client,
+    /// Set when this host has joined the remote brain.
+    channel: Option<Channel>,
     pending_sync: AtomicBool,
     sync_failures: AtomicUsize,
     availability: Mutex<Option<(Instant, bool)>>,
@@ -49,12 +61,18 @@ impl Gateway {
         Self {
             base: base.trim_end_matches('/').to_string(),
             client,
+            channel: None,
             // Until the worker proves the local store is fully synced, serve
             // locally so a restarted gateway cannot race a pending replay.
             pending_sync: AtomicBool::new(true),
             sync_failures: AtomicUsize::new(0),
             availability: Mutex::new(None),
         }
+    }
+
+    pub fn with_joined(mut self, joined: Joined) -> Self {
+        self.channel = Some(Channel::new(&self.base, joined));
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -82,7 +100,15 @@ impl Gateway {
         self.sync_failures.store(0, Ordering::Release);
     }
 
+    pub fn is_joined(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Whether to forward. A host that has not joined sends nothing.
     pub async fn available(&self) -> bool {
+        if !self.is_joined() {
+            return false;
+        }
         if let Some(cached) = *self
             .availability
             .lock()
@@ -121,16 +147,12 @@ impl Gateway {
         &self,
         method: &Method,
         uri: &Uri,
-        headers: &HeaderMap,
         body: &[u8],
     ) -> Result<Response, ForwardError> {
         let path = uri
             .path_and_query()
             .map(|value| value.as_str())
             .unwrap_or("/");
-        let url = format!("{}{}", self.base, path);
-        let method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-            .map_err(|error| ForwardError::Failed(error.to_string()))?;
         let timeout = if uri.path().ends_with("/v1/reflect") {
             Duration::from_secs(180)
         } else if uri.path().ends_with("/v1/hook") {
@@ -138,74 +160,58 @@ impl Gateway {
         } else {
             Duration::from_secs(5)
         };
-        let mut request = self.client.request(method, url).timeout(timeout);
-        for (name, value) in headers {
-            let name_text = name.as_str().to_ascii_lowercase();
-            if matches!(
-                name_text.as_str(),
-                "host"
-                    | "origin"
-                    | "content-length"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "transfer-encoding"
-                    | "upgrade"
-            ) {
-                continue;
-            }
-            if let (Ok(req_name), Ok(req_value)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
-                reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                request = request.header(req_name, req_value);
-            }
+        let mut reply = self.send(method, path, body, timeout).await?;
+        // A resent hook the brain had already run is recorded. An error here
+        // would have the hook keep it and record it again.
+        if uri.path() == "/v1/hook" && reply.status == StatusCode::CONFLICT.as_u16() {
+            reply = hook_done(body).map_err(ForwardError::Failed)?;
         }
-        if !body.is_empty() {
-            request = request.body(body.to_vec());
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) if error.is_connect() => {
-                return Err(ForwardError::Connect(error.to_string()));
-            }
-            Err(error) => return Err(ForwardError::Failed(error.to_string())),
-        };
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| ForwardError::Failed(error.to_string()))?;
-        let mut builder = Response::builder().status(status);
-        if let Some(content_type) = content_type {
-            builder = builder.header(axum::http::header::CONTENT_TYPE, content_type.as_bytes());
+        let mut builder = Response::builder().status(reply.status);
+        if let Some(content_type) = reply.content_type {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
         }
         builder
-            .body(Body::from(bytes))
+            .body(Body::from(reply.body))
             .map_err(|error| ForwardError::Failed(error.to_string()))
     }
 
-    async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let url = format!("{}{}", self.base, path);
-        let response = self
-            .client
-            .post(url)
-            .json(body)
-            .timeout(Duration::from_secs(60))
-            .send()
+    /// One request to the remote brain, encrypted.
+    async fn send(
+        &self,
+        method: &Method,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Reply, ForwardError> {
+        let Some(channel) = &self.channel else {
+            return Err(ForwardError::Connect("this host has not joined".into()));
+        };
+        channel
+            .request(method.as_str(), path, body, timeout)
             .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        let text = response.text().await.map_err(|error| error.to_string())?;
-        if !status.is_success() {
-            return Err(format!("remote POST {path}: HTTP {status}: {text}"));
+            .map_err(|error| match error {
+                ChannelError::NotSent(error) => ForwardError::Connect(error),
+                ChannelError::Failed(error) => ForwardError::Failed(error),
+            })
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let reply = self
+            .send(
+                &Method::POST,
+                path,
+                body.to_string().as_bytes(),
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|error| format!("remote POST {path}: {}", error.text()))?;
+        // Already run, and only its reply was lost.
+        if reply.status == StatusCode::CONFLICT.as_u16() {
+            return Ok(json!({}));
+        }
+        let text = String::from_utf8_lossy(&reply.body);
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("remote POST {path}: HTTP {}: {text}", reply.status));
         }
         if text.trim().is_empty() {
             return Ok(json!({}));
@@ -230,23 +236,32 @@ impl Gateway {
                 pairs.append_pair(key, value);
             }
         }
-        let response = self
-            .client
-            .get(url)
-            .timeout(Duration::from_secs(20))
-            .send()
+        let target = format!("{path}?{}", url.query().unwrap_or_default());
+        let reply = self
+            .send(&Method::GET, &target, &[], Duration::from_secs(20))
             .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(format!("remote GET {path}: HTTP {status}: {text}"));
+            .map_err(|error| format!("remote GET {path}: {}", error.text()))?;
+        if !(200..300).contains(&reply.status) {
+            let text = String::from_utf8_lossy(&reply.body);
+            return Err(format!("remote GET {path}: HTTP {}: {text}", reply.status));
         }
-        response
-            .json::<T>()
-            .await
-            .map_err(|error| error.to_string())
+        serde_json::from_slice(&reply.body).map_err(|error| error.to_string())
     }
+}
+
+/// What a hook is answered when all that is known is that it ran.
+fn hook_done(body: &[u8]) -> Result<Reply, String> {
+    let request: HookRequest = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    let response = HookResponse {
+        session: request.session.unwrap_or_default(),
+        event: request.event,
+        ..Default::default()
+    };
+    Ok(Reply {
+        status: StatusCode::OK.as_u16(),
+        content_type: Some("application/json".into()),
+        body: serde_json::to_vec(&response).map_err(|error| error.to_string())?,
+    })
 }
 
 pub async fn middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -273,13 +288,12 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
                 .into_response();
         }
     };
-    match gateway
-        .forward(&parts.method, &parts.uri, &parts.headers, &bytes)
-        .await
-    {
+    match gateway.forward(&parts.method, &parts.uri, &bytes).await {
         Ok(response) => response,
         Err(ForwardError::Connect(error)) => {
-            eprintln!("agent-brain gateway: remote unreachable, using local brain: {error}");
+            eprintln!(
+                "agent-brain gateway: using local brain, the remote did not take the request: {error}"
+            );
             let request = Request::from_parts(parts, Body::from(bytes));
             local_with_mark(&gateway, request, next).await
         }

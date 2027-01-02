@@ -24,10 +24,13 @@ use agent_brain::brain::{
     Brain, BrainOptions, NoteInput, ProjectLink, RecallInput, ReflectInput, Relation,
 };
 use agent_brain::client::{Api, ClientError};
+use agent_brain::secure;
 use agent_brain::server;
+use agent_brain::setup::RemoteSettings;
 use agent_brain::workspace::default_root;
 use std::collections::HashMap;
 use std::env;
+use std::time::Duration;
 
 fn usage(message: Option<&str>) -> ! {
     if let Some(message) = message {
@@ -63,6 +66,10 @@ fn usage(message: Option<&str>) -> ! {
             "  rehome <id> --project <p>            move an entry to another project (stop the daemon)",
             "  sessions remove <id>...              delete smoke-test sessions (stop the daemon)",
             "  reembed                              rebuild all vectors with AGENT_BRAIN_EMBED (stop the daemon first)",
+            "  invite [--ttl <minutes>]             print a code that lets one more host join this brain",
+            "  join <url> <code> [--name n]         join the brain at <url> and use it from this machine",
+            "  hosts [list]                         list the joined hosts",
+            "  hosts revoke <name>                  shut a host out",
             "  hook                                 process one JSON hook request from stdin",
             "  serve                                run the HTTP API",
             "",
@@ -125,6 +132,20 @@ fn repeated(args: &[String], name: &str) -> Vec<String> {
         .filter(|pair| pair[0] == flag && !pair[1].starts_with("--"))
         .map(|pair| pair[1].clone())
         .collect()
+}
+
+/// The address other machines would reach this one at. Connecting a UDP socket
+/// picks the outgoing interface without sending anything.
+fn lan_address() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+fn machine_name() -> Option<String> {
+    let output = std::process::Command::new("hostname").output().ok()?;
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The daemon has its own working directory, so `.` is resolved here.
@@ -290,6 +311,63 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = flags.get("cwd").cloned();
 
     match command.as_str() {
+        "invite" => {
+            let minutes = match flags.get("ttl") {
+                None => 10,
+                Some(value) => value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|minutes| *minutes > 0)
+                    .unwrap_or_else(|| usage(Some("--ttl takes a number of minutes"))),
+            };
+            let lifetime = Duration::from_secs(minutes.saturating_mul(60));
+            let code = secure::invite(&default_root(), lifetime)?;
+            let port = env::var("AGENT_BRAIN_PORT").unwrap_or_else(|_| "4319".to_string());
+            let address = lan_address().unwrap_or_else(|| "<this machine>".to_string());
+            println!("On the host to add, within {minutes} minutes:\n");
+            println!("  agent-brain join http://{address}:{port} {code}\n");
+            let host = env::var("AGENT_BRAIN_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+            if host.starts_with("127.") || host == "localhost" || host == "::1" {
+                println!(
+                    "This brain only listens on {host}. Set AGENT_BRAIN_HOST=0.0.0.0 in its settings and restart it first."
+                );
+            }
+        }
+        "join" => {
+            let [url, code] = positional.as_slice() else {
+                usage(Some("join needs <url> <code>"));
+            };
+            let name = flags
+                .get("name")
+                .cloned()
+                .or_else(machine_name)
+                .ok_or("cannot tell this machine's name; pass --name")?;
+            let root = default_root();
+            // Checked first, so that a problem here does not spend the code.
+            let settings = RemoteSettings::prepare(url.trim_end_matches('/'), &root)?;
+            secure::client::join(&root, url, code, &name).await?;
+            settings.save()?;
+            println!(
+                "joined as {name}; settings saved to {}",
+                settings.env_file.display()
+            );
+            println!("Run `agent-brain setup` to start, or restart, this machine's daemon.");
+        }
+        "hosts" if positional.first().is_some_and(|action| action == "revoke") => {
+            let [_, name] = positional.as_slice() else {
+                usage(Some("hosts revoke needs <name>"));
+            };
+            if !secure::revoke(&default_root(), name)? {
+                return Err(format!("no host named {name}").into());
+            }
+            println!("revoked {name}");
+        }
+        "hosts" if positional.first().is_none_or(|action| action == "list") => {
+            for host in secure::hosts(&default_root())? {
+                println!("{}  joined {}", host.name, host.added);
+            }
+        }
+        "hosts" => usage(Some("hosts takes list or revoke <name>")),
         "serve" => {
             let port = env::var("AGENT_BRAIN_PORT")
                 .ok()

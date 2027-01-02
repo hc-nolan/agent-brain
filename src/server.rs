@@ -12,6 +12,7 @@ use crate::config::{ConfigError, embedder_from_env, llm_from_env};
 use crate::embed::{Embedder, Vector};
 use crate::hook::{self, HookRequest};
 use crate::llm::Llm;
+use crate::secure;
 use crate::transcripts::{EventRow, SearchOptions, TranscriptError};
 use crate::util::{MAX_SEQ, iso_ago};
 use crate::workspace::default_root;
@@ -69,12 +70,24 @@ impl AppState {
         self
     }
 
-    pub fn from_env() -> Result<Self, ConfigError> {
+    pub fn with_joined(mut self, joined: secure::client::Joined) -> Self {
+        if let Some(gateway) = self.gateway.take() {
+            let gateway = crate::gateway::Gateway::new(gateway.base()).with_joined(joined);
+            self.gateway = Some(Arc::new(gateway));
+        }
+        self
+    }
+
+    pub fn from_env() -> Result<Self, ServerError> {
         let embedder = embedder_from_env()?;
         let llm = llm_from_env()?;
         let mut state = Self::new(default_root(), embedder, llm);
         if let Ok(remote) = std::env::var("AGENT_BRAIN_REMOTE_URL") {
             state = state.with_remote(&remote);
+            // Without having joined, the gateway records locally only.
+            if let Some(joined) = secure::client::joined(state.root_path())? {
+                state = state.with_joined(joined);
+            }
         }
         Ok(state)
     }
@@ -112,6 +125,8 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Brain(#[from] BrainError),
+    #[error(transparent)]
+    Secure(#[from] secure::SecureError),
 }
 
 pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
@@ -131,6 +146,14 @@ pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
         "agent-brain listening on http://{host}:{port} (root {}, embedder {embedder}, llm {llm})",
         state.root_path().display()
     );
+    if let Some(gateway) = &state.gateway
+        && !gateway.is_joined()
+    {
+        eprintln!(
+            "agent-brain gateway: this host has not joined {}, so sessions stay here; run `agent-brain invite` there and `agent-brain join` here, then restart",
+            gateway.base()
+        );
+    }
     crate::gateway::sync_tick(&state).await;
     let worker_state = state.clone();
     tokio::spawn(async move {
@@ -492,6 +515,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     {
         map.insert("gateway".into(), json!(true));
         map.insert("remote".into(), json!(gateway.base()));
+        map.insert("joined".into(), json!(gateway.is_joined()));
         map.insert("pendingSync".into(), json!(gateway.is_pending()));
         map.insert("remoteReachable".into(), json!(gateway.last_reachable()));
     }
