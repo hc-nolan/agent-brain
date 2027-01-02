@@ -18,14 +18,16 @@ use crate::workspace::default_root;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::uri::Authority;
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,6 +97,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::gateway::middleware,
         ))
+        .layer(middleware::from_fn(guard_browsers))
         .layer(middleware::from_fn_with_state(state.clone(), log_requests))
         .with_state(state)
 }
@@ -140,7 +143,8 @@ pub async fn serve(host: &str, port: u16) -> Result<(), ServerError> {
             embedding.tick(&worker_state).await;
         }
     });
-    axum::serve(listener, router(state)).await?;
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
@@ -399,6 +403,63 @@ async fn worker_tick(state: &AppState) {
             }
         }
     }
+}
+
+/// Keeps web pages out of the API, which asks for no credentials. A page from
+/// another site gives itself away by its `Origin`, or, having pointed its own
+/// domain at this machine (DNS rebinding), by the `Host` it asks for.
+async fn guard_browsers(request: Request, next: Next) -> Response {
+    match browser_refusal(&request) {
+        Some(reason) => ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: reason.into(),
+        }
+        .into_response(),
+        None => next.run(request).await,
+    }
+}
+
+fn browser_refusal(request: &Request) -> Option<&'static str> {
+    // Without a known peer, assume the stricter case.
+    let local_peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    let text = |name| {
+        request
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap_or_default())
+    };
+    refusal(local_peer, text(header::HOST), text(header::ORIGIN))
+}
+
+fn refusal(local_peer: bool, host: Option<&str>, origin: Option<&str>) -> Option<&'static str> {
+    if local_peer && !host.is_some_and(names_this_machine) {
+        return Some("over loopback, address the brain as localhost or 127.0.0.1");
+    }
+    let origin = origin?;
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    match (authority, host) {
+        (Some(authority), Some(host)) if authority.eq_ignore_ascii_case(host) => None,
+        _ => Some("requests from other web origins are refused"),
+    }
+}
+
+/// Whether a `Host` header is a name no other site can claim. `0.0.0.0` counts:
+/// it is what a daemon bound to every interface is health checked as.
+fn names_this_machine(host: &str) -> bool {
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    let name = authority.host();
+    let address = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 async fn log_requests(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -840,5 +901,49 @@ async fn get_action(
         _ => Err(ApiError::not_found(format!(
             "no route for GET /v1/{action}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_requests_must_name_this_machine() {
+        for host in [
+            "127.0.0.1:4319",
+            "localhost:4320",
+            "LocalHost",
+            "[::1]:4319",
+            "0.0.0.0:4319",
+        ] {
+            assert_eq!(refusal(true, Some(host), None), None, "{host}");
+        }
+        for host in [
+            "attacker.example:4319",
+            "localhost.attacker.example",
+            "127.0.0.1.attacker.example",
+            "192.168.1.5:4319",
+            "",
+        ] {
+            assert!(refusal(true, Some(host), None).is_some(), "{host}");
+        }
+        assert!(refusal(true, None, None).is_some());
+        assert_eq!(refusal(false, Some("brain.lan:4319"), None), None);
+    }
+
+    #[test]
+    fn only_a_page_the_daemon_served_may_send_an_origin() {
+        let host = Some("127.0.0.1:4319");
+        assert_eq!(refusal(true, host, Some("http://127.0.0.1:4319")), None);
+        for origin in [
+            "http://attacker.example",
+            "http://127.0.0.1:3000",
+            "http://localhost:4319",
+            "null",
+        ] {
+            assert!(refusal(true, host, Some(origin)).is_some(), "{origin}");
+            assert!(refusal(false, host, Some(origin)).is_some(), "{origin}");
+        }
     }
 }

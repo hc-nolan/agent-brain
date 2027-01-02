@@ -144,6 +144,7 @@ impl Gateway {
             if matches!(
                 name_text.as_str(),
                 "host"
+                    | "origin"
                     | "content-length"
                     | "connection"
                     | "keep-alive"
