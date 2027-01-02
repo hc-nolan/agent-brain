@@ -1,4 +1,5 @@
 mod common;
+use agent_brain::brain::NoteInput;
 use agent_brain::client::HttpClient;
 use agent_brain::secure;
 use agent_brain::secure::client::{Channel, ChannelError, join, joined};
@@ -8,6 +9,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use common::TempDir;
+use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +78,31 @@ async fn a_used_code_or_another_brain_s_code_admits_nobody() {
     assert!(join(second.path(), &url, &once, "b").await.is_err());
     assert!(joined(second.path()).unwrap().is_none());
     assert_eq!(secure::hosts(home.path()).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_joined_gateway_forwards_encrypted() {
+    let (home, host) = (TempDir::new("via-brain"), TempDir::new("via-host"));
+    let url = brain(home.path()).await;
+    join(host.path(), &url, &code(home.path()), "laptop")
+        .await
+        .unwrap();
+    let state = AppState::new(host.path(), None, None)
+        .with_remote(&url)
+        .with_joined(joined(host.path()).unwrap().unwrap());
+    let gateway = start(state.clone()).await;
+    agent_brain::gateway::sync_tick(&state).await;
+
+    HttpClient::new(&gateway)
+        .note(NoteInput {
+            session_id: "s1".into(),
+            text: "Written through the gateway.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let stats: Value = HttpClient::new(&gateway).stats().await.unwrap();
+    assert_eq!(stats, HttpClient::new(&url).stats().await.unwrap());
 }
 
 /// Stands between a host and its brain, keeping what is sent. While `forging`,
@@ -172,4 +199,36 @@ async fn replayed_requests_and_forged_refusals_change_nothing() {
     let resent = note("Third, about something else entirely.").await;
     assert_eq!(resent.unwrap().status, 409);
     assert_eq!(facts().await, 3);
+}
+
+#[tokio::test]
+async fn a_hook_whose_reply_is_forged_is_recorded_once() {
+    let (home, host) = (TempDir::new("hook-brain"), TempDir::new("hook-host"));
+    let url = brain(home.path()).await;
+    join(host.path(), &url, &code(home.path()), "laptop")
+        .await
+        .unwrap();
+    let meddler = meddle(url.clone()).await;
+    let state = AppState::new(host.path(), None, None)
+        .with_remote(&meddler.url)
+        .with_joined(joined(host.path()).unwrap().unwrap());
+    let gateway = start(state.clone()).await;
+    agent_brain::gateway::sync_tick(&state).await;
+
+    *meddler.forging.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+    let hook = reqwest::Client::new()
+        .post(format!("{gateway}/v1/hook"))
+        .json(&serde_json::json!({
+            "agent": "test",
+            "event": "events",
+            "session": "s1",
+            "events": [{ "kind": "user", "role": "user", "text": "only once" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(hook.status().is_success());
+    assert!(meddler.forged.load(Ordering::SeqCst));
+    let stats = HttpClient::new(&url).stats().await.unwrap();
+    assert_eq!(stats["events"], 1);
 }

@@ -2,6 +2,8 @@ mod common;
 use common::TempDir;
 
 use agent_brain::gateway::sync_tick;
+use agent_brain::secure;
+use agent_brain::secure::client::{join, joined};
 use agent_brain::server::{AppState, router};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
@@ -74,12 +77,19 @@ async fn fake_post(
     Json(json!({ "ok": true }))
 }
 
-async fn start_fake_remote(fake: FakeRemote) -> String {
+async fn start_fake_remote(fake: FakeRemote) -> (String, Arc<TempDir>) {
     let app = Router::new()
         .route("/health", get(fake_health))
         .route("/v1/read", get(fake_read))
         .route("/v1/:action", get(fake_get).post(fake_post))
         .with_state(fake);
+    let keys = Arc::new(TempDir::new("gateway-remote"));
+    let secure = agent_brain::secure::server::router(Arc::new(keys.path().into()), app.clone());
+    let url = serve(app.merge(secure)).await;
+    (url, keys)
+}
+
+async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -88,24 +98,51 @@ async fn start_fake_remote(fake: FakeRemote) -> String {
     format!("http://{address}")
 }
 
-async fn start_gateway(root: &std::path::Path, remote: &str) -> (String, AppState) {
-    let state = AppState::new(root, None, None).with_remote(remote);
-    let app = router(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{address}"), state)
+/// A gateway on `root` that has joined the brain at `remote`, whose keys are in
+/// `keys`.
+async fn start_gateway(root: &std::path::Path, remote: &str, keys: &TempDir) -> (String, AppState) {
+    let code = secure::invite(keys.path(), Duration::from_secs(60)).unwrap();
+    join(root, remote, &code, "gateway").await.unwrap();
+    let state = AppState::new(root, None, None)
+        .with_remote(remote)
+        .with_joined(joined(root).unwrap().unwrap());
+    (serve(router(state.clone())).await, state)
+}
+
+#[tokio::test]
+async fn a_gateway_that_has_not_joined_sends_nothing() {
+    let fake = FakeRemote::new(true, Vec::new());
+    let (remote, _keys) = start_fake_remote(fake.clone()).await;
+    let local = TempDir::new("gateway-unjoined");
+    let state = AppState::new(local.path(), None, None).with_remote(&remote);
+    let gateway = serve(router(state.clone())).await;
+    let client = reqwest::Client::new();
+
+    let noted = client
+        .post(format!("{gateway}/v1/note"))
+        .json(&json!({ "session": "s1", "text": "stays here" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(noted.status().is_success());
+    sync_tick(&state).await;
+    assert!(fake.recorded().is_empty());
+    let health: Value = reqwest::get(format!("{gateway}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["joined"], false);
 }
 
 #[tokio::test]
 async fn forwards_requests_when_remote_is_reachable() {
     let fake = FakeRemote::new(true, Vec::new());
-    let remote = start_fake_remote(fake.clone()).await;
+    let (remote, keys) = start_fake_remote(fake.clone()).await;
     let local = TempDir::new("gateway-forward");
     let local_root = local.path().to_path_buf();
-    let (gateway, state) = start_gateway(&local_root, &remote).await;
+    let (gateway, state) = start_gateway(&local_root, &remote, &keys).await;
 
     // The startup gate is cleared once the local store has nothing to sync.
     sync_tick(&state).await;
@@ -144,10 +181,10 @@ async fn falls_back_locally_and_syncs_when_remote_returns() {
             "role": "user"
         })],
     );
-    let remote = start_fake_remote(fake.clone()).await;
+    let (remote, keys) = start_fake_remote(fake.clone()).await;
     let local = TempDir::new("gateway-fallback");
     let local_root = local.path().to_path_buf();
-    let (gateway, state) = start_gateway(&local_root, &remote).await;
+    let (gateway, state) = start_gateway(&local_root, &remote, &keys).await;
     let client = reqwest::Client::new();
 
     let hook = client
@@ -235,9 +272,9 @@ async fn falls_back_locally_and_syncs_when_remote_returns() {
 #[tokio::test]
 async fn a_pending_encode_is_replayed_as_encode_not_stop() {
     let fake = FakeRemote::new(false, Vec::new());
-    let remote = start_fake_remote(fake.clone()).await;
+    let (remote, keys) = start_fake_remote(fake.clone()).await;
     let local = TempDir::new("gateway-encode");
-    let (gateway, state) = start_gateway(local.path(), &remote).await;
+    let (gateway, state) = start_gateway(local.path(), &remote, &keys).await;
     let client = reqwest::Client::new();
 
     let hook = client
