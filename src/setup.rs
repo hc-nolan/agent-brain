@@ -476,7 +476,7 @@ fn write_settings(env_file: &Path, settings: &Settings) -> Result<()> {
 }
 
 /// Replaces a file whole, so a hook firing now sees the old or the new one.
-fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
+pub(crate) fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
