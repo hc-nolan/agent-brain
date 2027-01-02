@@ -85,7 +85,7 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/v1/projects", get(projects))
         .route("/v1/projects/merge", post(merge_projects))
@@ -97,9 +97,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::gateway::middleware,
         ))
+        .with_state(state.clone());
+    let secure = crate::secure::server::router(state.root.clone(), api.clone());
+    api.merge(secure)
         .layer(middleware::from_fn(guard_browsers))
-        .layer(middleware::from_fn_with_state(state.clone(), log_requests))
-        .with_state(state)
+        .layer(middleware::from_fn_with_state(state, log_requests))
 }
 
 #[derive(Debug, thiserror::Error)]
